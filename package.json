@@ -2,7 +2,7 @@
     "name": "jarvis",
     "productName": "Jarvis",
     "version": "0.5.0",
-    "description": "Jarvis",
+    "description": "Jarvis — a real-time AI assistant for live calls, interviews, presentations, and meetings.",
     "main": "src/index.js",
     "scripts": {
         "start": "electron-forge start",
@@ -13,15 +13,16 @@
         "build:macos-audio": "bash src/native/macos/build.sh"
     },
     "keywords": [
-        "cheating daddy",
-        "cheating daddy ai",
-        "cheating daddy ai assistant",
-        "cheating daddy ai assistant for interviews",
-        "cheating daddy ai assistant for interviews"
+        "jarvis",
+        "ai-assistant",
+        "real-time-ai",
+        "interview-assistant",
+        "electron",
+        "gemini"
     ],
     "author": {
-        "name": "sohzm",
-        "email": "sohambharambe9@gmail.com"
+        "name": "SolidFebin",
+        "email": "febinmathew2713@gmail.com"
     },
     "license": "GPL-3.0",
     "dependencies": {

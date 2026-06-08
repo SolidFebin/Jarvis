@@ -5,20 +5,20 @@ module.exports = {
     packagerConfig: {
         asar: true,
         extraResource: ['./src/assets/SystemAudioDump', './src/assets/SystemAudioCapture'],
-        name: 'Cheating Daddy',
+        name: 'Jarvis',
         icon: 'src/assets/logo',
         extendInfo: {
             // Microphone usage covers the SCK helper's mic fallback and any
             // renderer-side getUserMedia() calls.
             NSMicrophoneUsageDescription:
-                'Cheating Daddy uses the microphone to transcribe your voice and provide live assistance during calls and interviews.',
+                'Jarvis uses the microphone to transcribe your voice and provide live assistance during calls and interviews.',
             // System Audio Recording is required by the Core Audio Process
             // Tap helper (SystemAudioCapture). Without it macOS silently
             // delivers all-zero buffers from the tap, and we cannot capture
             // iPhone Continuity / FaceTime / CallKit-routed call audio.
             NSAudioCaptureUsageDescription:
-                "Cheating Daddy needs to record system audio (including phone-call audio) so it can transcribe the other side of the conversation. Audio is only sent to Google Gemini for live AI assistance and isn't stored anywhere else.",
-            NSScreenCaptureUsageDescription: 'Cheating Daddy captures your screen so the AI assistant can see what you are working on.',
+                "Jarvis needs to record system audio (including phone-call audio) so it can transcribe the other side of the conversation. Audio is only sent to Google Gemini for live AI assistance and isn't stored anywhere else.",
+            NSScreenCaptureUsageDescription: 'Jarvis captures your screen so the AI assistant can see what you are working on.',
         },
         // use `security find-identity -v -p codesigning` to find your identity
         // for macos signing
@@ -43,9 +43,9 @@ module.exports = {
         {
             name: '@electron-forge/maker-squirrel',
             config: {
-                name: 'cheating-daddy',
-                productName: 'Cheating Daddy',
-                shortcutName: 'Cheating Daddy',
+                name: 'jarvis',
+                productName: 'Jarvis',
+                shortcutName: 'Jarvis',
                 createDesktopShortcut: true,
                 createStartMenuShortcut: true,
             },
@@ -59,8 +59,8 @@ module.exports = {
             platforms: ['linux'],
             config: {
                 options: {
-                    name: 'Cheating Daddy',
-                    productName: 'Cheating Daddy',
+                    name: 'Jarvis',
+                    productName: 'Jarvis',
                     genericName: 'AI Assistant',
                     description: 'AI assistant for interviews and learning',
                     categories: ['Development', 'Education'],

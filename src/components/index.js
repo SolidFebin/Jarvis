@@ -1,5 +1,5 @@
 // Main app components
-export { CheatingDaddyApp } from './app/CheatingDaddyApp.js';
+export { JarvisApp } from './app/JarvisApp.js';
 export { AppHeader } from './app/AppHeader.js';
 
 // View components

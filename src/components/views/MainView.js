@@ -150,8 +150,8 @@ export class MainView extends LitElement {
     }
 
     async _loadApiKeys() {
-        this.apiKey = await cheatingDaddy.storage.getApiKey();
-        this.fallbackApiKey = await cheatingDaddy.storage.getFallbackApiKey();
+        this.apiKey = await jarvis.storage.getApiKey();
+        this.fallbackApiKey = await jarvis.storage.getFallbackApiKey();
         this.requestUpdate();
     }
 
@@ -187,7 +187,7 @@ export class MainView extends LitElement {
 
     async handleInput(e) {
         this.apiKey = e.target.value;
-        await cheatingDaddy.storage.setApiKey(e.target.value);
+        await jarvis.storage.setApiKey(e.target.value);
         if (this.showApiKeyError) {
             this.showApiKeyError = false;
         }
@@ -195,7 +195,7 @@ export class MainView extends LitElement {
 
     async handleFallbackInput(e) {
         this.fallbackApiKey = e.target.value;
-        await cheatingDaddy.storage.setFallbackApiKey(e.target.value);
+        await jarvis.storage.setFallbackApiKey(e.target.value);
     }
 
     handleStartClick() {

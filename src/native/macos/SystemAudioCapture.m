@@ -185,7 +185,7 @@ static OSStatus createTap(void) {
         logErrf("Failed to allocate CATapDescription.");
         return kAudioHardwareIllegalOperationError;
     }
-    gTapDescription.name = @"Cheating Daddy System Audio Tap";
+    gTapDescription.name = @"Jarvis System Audio Tap";
     gTapDescription.privateTap = YES;
 
     AudioObjectID newTap = kAudioObjectUnknown;
@@ -208,7 +208,7 @@ static OSStatus createTap(void) {
 
 static OSStatus createAggregateDevice(void) {
     NSString *aggregateUID =
-        [NSString stringWithFormat:@"cheating-daddy.audio-capture.%@", [[NSUUID UUID] UUIDString]];
+        [NSString stringWithFormat:@"jarvis.audio-capture.%@", [[NSUUID UUID] UUIDString]];
 
     // Tap-only aggregate device — no sub-devices. This is the configuration
     // Chromium and Apple's own AudioCap sample use; including a sub-device
@@ -216,7 +216,7 @@ static OSStatus createAggregateDevice(void) {
     // actually starting (AudioDeviceStart returns noErr but IsRunning stays
     // false and the IO proc never fires).
     NSDictionary *description = @{
-        @(kAudioAggregateDeviceNameKey) : @"Cheating Daddy System Audio",
+        @(kAudioAggregateDeviceNameKey) : @"Jarvis System Audio",
         @(kAudioAggregateDeviceUIDKey) : aggregateUID,
         @(kAudioAggregateDeviceIsPrivateKey) : @(1),
         @(kAudioAggregateDeviceTapAutoStartKey) : @(0),
@@ -395,7 +395,7 @@ static void handleInputData(const AudioBufferList *inInputData) {
 static OSStatus startIO(void) {
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    gIOQueue = dispatch_queue_create("cheating-daddy.audio-io", attr);
+    gIOQueue = dispatch_queue_create("jarvis.audio-io", attr);
 
     AudioDeviceIOProcID procID = NULL;
     OSStatus status = AudioDeviceCreateIOProcIDWithBlock(

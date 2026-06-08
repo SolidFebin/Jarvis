@@ -523,8 +523,8 @@ export class AssistantView extends LitElement {
     }
 
     async loadLimits() {
-        if (window.cheatingDaddy?.storage?.getTodayLimits) {
-            const limits = await window.cheatingDaddy.storage.getTodayLimits();
+        if (window.jarvis?.storage?.getTodayLimits) {
+            const limits = await window.jarvis.storage.getTodayLimits();
             this.flashCount = limits.flash?.count || 0;
             this.flashLiteCount = limits.flashLite?.count || 0;
         }
