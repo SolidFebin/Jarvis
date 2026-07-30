@@ -324,6 +324,10 @@ export class AssistantView extends LitElement {
         shouldAnimateResponse: { type: Boolean },
         flashCount: { type: Number },
         flashLiteCount: { type: Number },
+        flashLimit: { type: Number },
+        flashLiteLimit: { type: Number },
+        flashUsage: { type: Object },
+        flashLiteUsage: { type: Object },
     };
 
     constructor() {
@@ -334,6 +338,10 @@ export class AssistantView extends LitElement {
         this.onSendText = () => {};
         this.flashCount = 0;
         this.flashLiteCount = 0;
+        this.flashLimit = 0;
+        this.flashLiteLimit = 0;
+        this.flashUsage = {};
+        this.flashLiteUsage = {};
     }
 
     getProfileNames() {
@@ -523,10 +531,26 @@ export class AssistantView extends LitElement {
     }
 
     async loadLimits() {
+        // Prefer the richer usage summary (rpm/tpm/rpd); fall back to the daily
+        // counts for older builds.
+        if (window.jarvis?.storage?.getUsage) {
+            const usage = await window.jarvis.storage.getUsage();
+            if (usage) {
+                this.flashUsage = usage.flash || {};
+                this.flashLiteUsage = usage.flashLite || {};
+                this.flashCount = this.flashUsage.rpd || 0;
+                this.flashLiteCount = this.flashLiteUsage.rpd || 0;
+                this.flashLimit = this.flashUsage.limits?.rpd || 0;
+                this.flashLiteLimit = this.flashLiteUsage.limits?.rpd || 0;
+                return;
+            }
+        }
         if (window.jarvis?.storage?.getTodayLimits) {
             const limits = await window.jarvis.storage.getTodayLimits();
             this.flashCount = limits.flash?.count || 0;
             this.flashLiteCount = limits.flashLite?.count || 0;
+            this.flashLimit = limits.flash?.limit || 0;
+            this.flashLiteLimit = limits.flashLite?.limit || 0;
         }
     }
 
@@ -612,13 +636,17 @@ export class AssistantView extends LitElement {
                     <div class="tooltip">
                         <div class="tooltip-row">
                             <span class="tooltip-label">Flash</span>
-                            <span class="tooltip-value">${this.flashCount}/20</span>
+                            <span class="tooltip-value">
+                                ${this.flashCount}/${this.flashLimit} today · ${this.flashUsage?.rpm || 0}/${this.flashUsage?.limits?.rpm ?? '–'} /min
+                            </span>
                         </div>
                         <div class="tooltip-row">
                             <span class="tooltip-label">Flash Lite</span>
-                            <span class="tooltip-value">${this.flashLiteCount}/20</span>
+                            <span class="tooltip-value">
+                                ${this.flashLiteCount}/${this.flashLiteLimit} today · ${this.flashLiteUsage?.rpm || 0}/${this.flashLiteUsage?.limits?.rpm ?? '–'} /min
+                            </span>
                         </div>
-                        <div class="tooltip-note">Resets every 24 hours</div>
+                        <div class="tooltip-note">Daily resets at midnight UTC · per-minute is a rolling window</div>
                     </div>
                     <button class="screen-answer-btn" @click=${this.handleScreenAnswer}>
                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">

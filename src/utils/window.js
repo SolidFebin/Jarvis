@@ -3,6 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('os');
 const storage = require('../storage');
+const { requestAnswer } = require('../ai/answerGenerator');
 
 let mouseEventsIgnored = false;
 let windowResizing = false;
@@ -110,6 +111,7 @@ function getDefaultKeybinds() {
         toggleVisibility: isMac ? 'Cmd+\\' : 'Ctrl+\\',
         toggleClickThrough: isMac ? 'Cmd+M' : 'Ctrl+M',
         nextStep: isMac ? 'Cmd+Enter' : 'Ctrl+Enter',
+        answerNow: isMac ? 'Cmd+Space' : 'Ctrl+Space',
         previousResponse: isMac ? 'Cmd+[' : 'Ctrl+[',
         nextResponse: isMac ? 'Cmd+]' : 'Ctrl+]',
         scrollUp: isMac ? 'Cmd+Shift+Up' : 'Ctrl+Shift+Up',
@@ -222,6 +224,22 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
             console.log(`Registered nextStep: ${keybinds.nextStep}`);
         } catch (error) {
             console.error(`Failed to register nextStep (${keybinds.nextStep}):`, error);
+        }
+    }
+
+    // Register manual "answer now" shortcut — force-generate an answer from the
+    // current interviewer transcript (Stall-and-Fetch manual override).
+    // NOTE: on macOS, Cmd+Space is Spotlight by default; if it doesn't fire,
+    // free it in System Settings or rebind here.
+    if (keybinds.answerNow) {
+        try {
+            globalShortcut.register(keybinds.answerNow, () => {
+                console.log('Answer-now shortcut triggered');
+                requestAnswer('manual');
+            });
+            console.log(`Registered answerNow: ${keybinds.answerNow}`);
+        } catch (error) {
+            console.error(`Failed to register answerNow (${keybinds.answerNow}):`, error);
         }
     }
 
@@ -468,6 +486,10 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
                 case 'history':
                     targetWidth = baseWidth;
                     targetHeight = layoutMode === 'compact' ? 650 : 750;
+                    break;
+                case 'knowledge':
+                    targetWidth = baseWidth;
+                    targetHeight = layoutMode === 'compact' ? 700 : 800;
                     break;
                 case 'assistant':
                 case 'onboarding':

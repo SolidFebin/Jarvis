@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { MODELS, LIMITS } = require('./config/models');
 
 const CONFIG_VERSION = 1;
 
@@ -26,13 +27,33 @@ const DEFAULT_PREFERENCES = {
     audioMode: 'speaker_only',
     fontSize: 'medium',
     backgroundTransparency: 0.8,
-    googleSearchEnabled: false
+    // Defaults ON to match the UI toggle default and the app's prior effective
+    // behavior. Can be turned off per-user; the value is read fresh from here.
+    googleSearchEnabled: true,
+    // RAG (reference-knowledge retrieval). Off by default; opt in once files are
+    // added. topK = how many retrieved chunks to inject per answer.
+    ragEnabled: false,
+    ragTopK: 4,
+    // Voice Activity Detection: skip streaming silent audio. On by default; can
+    // be turned off if it ever clips speech in a noisy setup.
+    vadEnabled: true,
+    // Answer trigger: 'candidate' = answer when YOU start speaking (mic cue) or
+    // the manual hotkey, with a silence fallback. 'manual' = hotkey only.
+    triggerMode: 'candidate',
+    // Safety net: if no cue/hotkey, auto-answer after the silence fallback.
+    answerFallbackEnabled: true,
+    // Transcription engine: 'cloud' = Gemini Live (default), 'local' = on-device
+    // whisper.cpp (free + private, no Live API). Experimental.
+    transcriptionMode: 'cloud'
 };
 
 const DEFAULT_KEYBINDS = null; // null means use system defaults
 
 const DEFAULT_LIMITS = {
-    data: [] // Array of { date: 'YYYY-MM-DD', flash: { count: 0 }, flashLite: { count: 0 } }
+    version: 3,
+    events: [], // Append per request: { ts, model, input, output }; pruned to 24h.
+    learnedCaps: {}, // model -> { rpd } learned from 429 quotaValue (overrides config)
+    exhaustedUntil: {} // model -> timestamp(ms) it's known-exhausted until (daily/per-min 429)
 };
 
 // Get the config directory path based on OS
@@ -240,89 +261,162 @@ function setKeybinds(keybinds) {
     return writeJsonFile(getKeybindsPath(), keybinds);
 }
 
-// ============ LIMITS (Rate Limiting) ============
+// ============ LIMITS (Usage accounting: RPM / TPM / RPD) ============
+//
+// One event is recorded per AI request, with a timestamp and token counts.
+// Metrics are derived on demand from those events:
+//   RPM / TPM → requests / tokens in the last 60 seconds (rolling window)
+//   RPD / TPD → requests / tokens so far today (UTC calendar day)
+// Events older than 24h are pruned on write so the file stays small.
+
+const ONE_MINUTE_MS = 60 * 1000;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 function getLimits() {
-    return readJsonFile(getLimitsPath(), DEFAULT_LIMITS);
+    const limits = readJsonFile(getLimitsPath(), DEFAULT_LIMITS);
+    // Normalize / migrate older formats (which stored { data: [...] } daily
+    // counts). Anything without an events array starts fresh.
+    if (!limits || !Array.isArray(limits.events)) {
+        return { version: 3, events: [], learnedCaps: {}, exhaustedUntil: {} };
+    }
+    if (!limits.learnedCaps) limits.learnedCaps = {};
+    if (!limits.exhaustedUntil) limits.exhaustedUntil = {};
+    return limits;
+}
+
+// Effective per-model caps: config defaults overlaid with anything learned from
+// a 429 (the API tells us the real number in the error's quotaValue).
+function effectiveCaps(model, limits) {
+    const base = LIMITS[model] || {};
+    const learned = (limits.learnedCaps && limits.learnedCaps[model]) || {};
+    return { ...base, ...learned };
+}
+
+function nextUtcMidnight(now = Date.now()) {
+    const d = new Date(now);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+}
+
+// Record a daily-quota 429: learn the real cap and mark the model exhausted
+// until the next UTC reset, so we stop calling it instead of hammering.
+function markDailyExhausted(model, learnedRpd, now = Date.now()) {
+    const limits = getLimits();
+    if (learnedRpd != null && Number.isFinite(learnedRpd)) {
+        limits.learnedCaps[model] = { ...(limits.learnedCaps[model] || {}), rpd: learnedRpd };
+    }
+    limits.exhaustedUntil[model] = nextUtcMidnight(now);
+    setLimits(limits);
+}
+
+// Record a transient (per-minute) 429: back off this model until `untilMs`.
+function markTempExhausted(model, untilMs) {
+    const limits = getLimits();
+    limits.exhaustedUntil[model] = untilMs;
+    setLimits(limits);
 }
 
 function setLimits(limits) {
     return writeJsonFile(getLimitsPath(), limits);
 }
 
-function getTodayDateString() {
-    const now = new Date();
-    return now.toISOString().split('T')[0]; // YYYY-MM-DD
+function getTodayDateString(ts = Date.now()) {
+    return new Date(ts).toISOString().split('T')[0]; // YYYY-MM-DD (UTC)
 }
 
-function getTodayLimits() {
+// Record one request's usage. `usage` may include { inputTokens, outputTokens }.
+function recordUsage(model, usage = {}) {
+    const now = Date.now();
+    const input = usage.inputTokens || 0;
+    const output = usage.outputTokens || 0;
+
     const limits = getLimits();
-    const today = getTodayDateString();
+    limits.events.push({ ts: now, model, input, output });
+    // Prune anything older than 24h (covers both the day and minute windows).
+    limits.events = limits.events.filter(e => now - e.ts < ONE_DAY_MS);
+    setLimits(limits);
 
-    // Find today's entry
-    const todayEntry = limits.data.find(entry => entry.date === today);
+    return getModelUsage(model, now, limits);
+}
 
-    if (todayEntry) {
-        return todayEntry;
+// Back-compat alias: older callers increment a request count; now they may also
+// pass token usage so TPM/TPD are accurate.
+function incrementLimitCount(model, usage = {}) {
+    return recordUsage(model, usage);
+}
+
+// Rolling-window usage + remaining quota for a single model.
+function getModelUsage(model, now = Date.now(), limits = getLimits()) {
+    const today = getTodayDateString(now);
+    let rpm = 0;
+    let tpm = 0;
+    let rpd = 0;
+    let tpd = 0;
+
+    for (const e of limits.events) {
+        if (e.model !== model) continue;
+        const tokens = (e.input || 0) + (e.output || 0);
+        if (now - e.ts < ONE_MINUTE_MS) {
+            rpm++;
+            tpm += tokens;
+        }
+        if (getTodayDateString(e.ts) === today) {
+            rpd++;
+            tpd += tokens;
+        }
     }
 
-    // No entry for today - clean old entries and create new one
-    limits.data = limits.data.filter(entry => entry.date === today);
-    const newEntry = {
-        date: today,
-        flash: { count: 0 },
-        flashLite: { count: 0 }
+    const caps = effectiveCaps(model, limits);
+    const remaining = {
+        rpm: caps.rpm != null ? Math.max(0, caps.rpm - rpm) : null,
+        tpm: caps.tpm != null ? Math.max(0, caps.tpm - tpm) : null,
+        rpd: caps.rpd != null ? Math.max(0, caps.rpd - rpd) : null,
     };
-    limits.data.push(newEntry);
-    setLimits(limits);
+    // Known-exhausted window learned from a 429 (daily until reset, or a short
+    // per-minute backoff) takes precedence over the computed counters.
+    const until = (limits.exhaustedUntil && limits.exhaustedUntil[model]) || 0;
+    const backedOff = until > now;
+    const exhausted =
+        backedOff ||
+        (caps.rpd != null && rpd >= caps.rpd) ||
+        (caps.rpm != null && rpm >= caps.rpm) ||
+        (caps.tpm != null && tpm >= caps.tpm);
 
-    return newEntry;
+    return { model, rpm, tpm, rpd, tpd, limits: caps, remaining, exhausted, exhaustedUntil: until || null };
 }
 
-function incrementLimitCount(model) {
+// Back-compat shape for the UI tooltip: per-model daily request counts + caps.
+function getTodayLimits(now = Date.now()) {
     const limits = getLimits();
-    const today = getTodayDateString();
-
-    // Find or create today's entry
-    let todayEntry = limits.data.find(entry => entry.date === today);
-
-    if (!todayEntry) {
-        // Clean old entries and create new one
-        limits.data = [];
-        todayEntry = {
-            date: today,
-            flash: { count: 0 },
-            flashLite: { count: 0 }
-        };
-        limits.data.push(todayEntry);
-    } else {
-        // Clean old entries, keep only today
-        limits.data = limits.data.filter(entry => entry.date === today);
-    }
-
-    // Increment the appropriate model count
-    if (model === 'gemini-2.5-flash') {
-        todayEntry.flash.count++;
-    } else if (model === 'gemini-2.5-flash-lite') {
-        todayEntry.flashLite.count++;
-    }
-
-    setLimits(limits);
-    return todayEntry;
+    const flash = getModelUsage(MODELS.flash, now, limits);
+    const flashLite = getModelUsage(MODELS.flashLite, now, limits);
+    return {
+        date: getTodayDateString(now),
+        flash: { count: flash.rpd, limit: flash.limits.rpd ?? null },
+        flashLite: { count: flashLite.rpd, limit: flashLite.limits.rpd ?? null },
+    };
 }
 
-function getAvailableModel() {
-    const todayLimits = getTodayLimits();
+// Full per-model usage for the UI (rpm/tpm/rpd + remaining + caps).
+function getUsageSummary(now = Date.now()) {
+    const limits = getLimits();
+    return {
+        flash: getModelUsage(MODELS.flash, now, limits),
+        flashLite: getModelUsage(MODELS.flashLite, now, limits),
+    };
+}
 
-    // RPD limits: flash = 20, flash-lite = 20
-    // After both exhausted, fall back to flash (for paid API users)
-    if (todayLimits.flash.count < 20) {
-        return 'gemini-2.5-flash';
-    } else if (todayLimits.flashLite.count < 20) {
-        return 'gemini-2.5-flash-lite';
+// Pick a model to use, routing around free-tier exhaustion. Prefer flash, fall
+// back to flash-lite; if both are out of quota, return flash (paid keys ignore
+// the free-tier caps anyway).
+function getAvailableModel(now = Date.now()) {
+    const limits = getLimits();
+    if (!getModelUsage(MODELS.flash, now, limits).exhausted) {
+        return MODELS.flash;
     }
-
-    return 'gemini-2.5-flash'; // Default to flash for paid API users
+    if (!getModelUsage(MODELS.flashLite, now, limits).exhausted) {
+        return MODELS.flashLite;
+    }
+    return MODELS.flash;
 }
 
 // ============ HISTORY ============
@@ -458,11 +552,16 @@ module.exports = {
     getKeybinds,
     setKeybinds,
 
-    // Limits (Rate Limiting)
+    // Limits (Usage accounting)
     getLimits,
     setLimits,
+    recordUsage,
+    getModelUsage,
+    getUsageSummary,
     getTodayLimits,
     incrementLimitCount,
+    markDailyExhausted,
+    markTempExhausted,
     getAvailableModel,
 
     // History

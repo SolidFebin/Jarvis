@@ -5,6 +5,7 @@ if (require('electron-squirrel-startup')) {
 const { app, BrowserWindow, shell, ipcMain } = require('electron');
 const { createWindow, updateGlobalShortcuts } = require('./utils/window');
 const { setupGeminiIpcHandlers, stopMacOSAudioCapture, sendToRenderer } = require('./utils/gemini');
+const { setupRagIpcHandlers } = require('./ipc/ragHandlers');
 const storage = require('./storage');
 
 const geminiSessionRef = { current: null };
@@ -23,6 +24,7 @@ app.whenReady().then(async () => {
     setupGeminiIpcHandlers(geminiSessionRef);
     setupStorageIpcHandlers();
     setupGeneralIpcHandlers();
+    setupRagIpcHandlers();
 });
 
 app.on('window-all-closed', () => {
@@ -236,6 +238,15 @@ function setupStorageIpcHandlers() {
             return { success: true, data: storage.getTodayLimits() };
         } catch (error) {
             console.error('Error getting today limits:', error);
+            return { success: false, error: error.message };
+        }
+    });
+
+    ipcMain.handle('storage:get-usage', async () => {
+        try {
+            return { success: true, data: storage.getUsageSummary() };
+        } catch (error) {
+            console.error('Error getting usage summary:', error);
             return { success: false, error: error.message };
         }
     });

@@ -129,6 +129,7 @@ export class AppHeader extends LitElement {
         onCustomizeClick: { type: Function },
         onHelpClick: { type: Function },
         onHistoryClick: { type: Function },
+        onKnowledgeClick: { type: Function },
         onCloseClick: { type: Function },
         onBackClick: { type: Function },
         onHideToggleClick: { type: Function },
@@ -144,6 +145,7 @@ export class AppHeader extends LitElement {
         this.onCustomizeClick = () => {};
         this.onHelpClick = () => {};
         this.onHistoryClick = () => {};
+        this.onKnowledgeClick = () => {};
         this.onCloseClick = () => {};
         this.onBackClick = () => {};
         this.onHideToggleClick = () => {};
@@ -247,6 +249,7 @@ export class AppHeader extends LitElement {
             customize: 'Customize',
             help: 'Help & Shortcuts',
             history: 'Conversation History',
+            knowledge: 'Knowledge',
             advanced: 'Advanced Tools',
             assistant: 'Jarvis',
         };
@@ -267,7 +270,7 @@ export class AppHeader extends LitElement {
     }
 
     isNavigationView() {
-        const navigationViews = ['customize', 'help', 'history', 'advanced'];
+        const navigationViews = ['customize', 'help', 'history', 'knowledge', 'advanced'];
         return navigationViews.includes(this.currentView);
     }
 
@@ -298,6 +301,11 @@ export class AppHeader extends LitElement {
                               <button class="icon-button" @click=${this.onHistoryClick}>
                                   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
                                       <path fill-rule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm.75-13a.75.75 0 0 0-1.5 0v5c0 .414.336.75.75.75h4a.75.75 0 0 0 0-1.5h-3.25V5Z" clip-rule="evenodd" />
+                                  </svg>
+                              </button>
+                              <button class="icon-button" @click=${this.onKnowledgeClick} title="Knowledge">
+                                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
+                                      <path d="M3 3.5A1.5 1.5 0 0 1 4.5 2H15a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4.5A1.5 1.5 0 0 1 3 14.5v-11Zm2 .5v10h9V4H5Zm1.5 2.25A.75.75 0 0 1 7.25 5.5h4a.75.75 0 0 1 0 1.5h-4a.75.75 0 0 1-.75-.75Zm0 3A.75.75 0 0 1 7.25 8.5h4a.75.75 0 0 1 0 1.5h-4a.75.75 0 0 1-.75-.75Z" />
                                   </svg>
                               </button>
                               <button class="icon-button" @click=${this.onCustomizeClick}>

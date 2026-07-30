@@ -6,6 +6,7 @@ import { HelpView } from '../views/HelpView.js';
 import { HistoryView } from '../views/HistoryView.js';
 import { AssistantView } from '../views/AssistantView.js';
 import { OnboardingView } from '../views/OnboardingView.js';
+import { KnowledgeView } from '../views/KnowledgeView.js';
 
 export class JarvisApp extends LitElement {
     static styles = css`
@@ -60,7 +61,8 @@ export class JarvisApp extends LitElement {
 
         .main-content.settings-view,
         .main-content.help-view,
-        .main-content.history-view {
+        .main-content.history-view,
+        .main-content.knowledge-view {
             padding: 0;
         }
 
@@ -300,8 +302,18 @@ export class JarvisApp extends LitElement {
         this.requestUpdate();
     }
 
+    handleKnowledgeClick() {
+        this.currentView = 'knowledge';
+        this.requestUpdate();
+    }
+
         async handleClose() {
-        if (this.currentView === 'customize' || this.currentView === 'help' || this.currentView === 'history') {
+        if (
+            this.currentView === 'customize' ||
+            this.currentView === 'help' ||
+            this.currentView === 'history' ||
+            this.currentView === 'knowledge'
+        ) {
             this.currentView = 'main';
         } else if (this.currentView === 'assistant') {
             jarvis.stopCapture();
@@ -481,6 +493,9 @@ export class JarvisApp extends LitElement {
             case 'history':
                 return html` <history-view></history-view> `;
 
+            case 'knowledge':
+                return html` <knowledge-view></knowledge-view> `;
+
             case 'assistant':
                 return html`
                     <assistant-view
@@ -511,6 +526,7 @@ export class JarvisApp extends LitElement {
             'customize': 'settings-view',
             'help': 'help-view',
             'history': 'history-view',
+            'knowledge': 'knowledge-view',
         };
         const mainContentClass = `main-content ${viewClassMap[this.currentView] || 'with-border'}`;
 
@@ -524,6 +540,7 @@ export class JarvisApp extends LitElement {
                         .onCustomizeClick=${() => this.handleCustomizeClick()}
                         .onHelpClick=${() => this.handleHelpClick()}
                         .onHistoryClick=${() => this.handleHistoryClick()}
+                        .onKnowledgeClick=${() => this.handleKnowledgeClick()}
                         .onCloseClick=${() => this.handleClose()}
                         .onBackClick=${() => this.handleBackClick()}
                         .onHideToggleClick=${() => this.handleHideToggle()}

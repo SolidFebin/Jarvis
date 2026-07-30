@@ -542,6 +542,8 @@ export class CustomizeView extends LitElement {
         layoutMode: { type: String },
         keybinds: { type: Object },
         googleSearchEnabled: { type: Boolean },
+        vadEnabled: { type: Boolean },
+        transcriptionMode: { type: String },
         backgroundTransparency: { type: Number },
         fontSize: { type: Number },
         theme: { type: String },
@@ -569,6 +571,10 @@ export class CustomizeView extends LitElement {
 
         // Google Search default
         this.googleSearchEnabled = true;
+        // Voice Activity Detection default
+        this.vadEnabled = true;
+        // Transcription engine default
+        this.transcriptionMode = 'cloud';
 
         // Clear data state
         this.isClearing = false;
@@ -676,6 +682,8 @@ export class CustomizeView extends LitElement {
             ]);
 
             this.googleSearchEnabled = prefs.googleSearchEnabled ?? true;
+            this.vadEnabled = prefs.vadEnabled ?? true;
+            this.transcriptionMode = prefs.transcriptionMode || 'cloud';
             this.backgroundTransparency = prefs.backgroundTransparency ?? 0.8;
             this.fontSize = prefs.fontSize ?? 20;
             this.audioMode = prefs.audioMode ?? 'speaker_only';
@@ -994,6 +1002,19 @@ export class CustomizeView extends LitElement {
         // Update the input value
         e.target.value = keybind;
         e.target.blur();
+    }
+
+    async handleVadChange(e) {
+        this.vadEnabled = e.target.checked;
+        await jarvis.storage.updatePreference('vadEnabled', this.vadEnabled);
+        // Refresh the renderer's cached prefs so capture picks it up immediately.
+        jarvis.refreshPreferencesCache?.();
+    }
+
+    async handleTranscriptionModeChange(e) {
+        this.transcriptionMode = e.target.checked ? 'local' : 'cloud';
+        await jarvis.storage.updatePreference('transcriptionMode', this.transcriptionMode);
+        jarvis.refreshPreferencesCache?.();
     }
 
     async handleGoogleSearchChange(e) {
@@ -1348,6 +1369,35 @@ export class CustomizeView extends LitElement {
                 <div class="form-description" style="margin-left: 24px; margin-top: -8px;">
                     Allow the AI to search Google for up-to-date information during conversations.
                     <br /><strong>Note:</strong> Changes take effect when starting a new AI session.
+                </div>
+                <div class="checkbox-group">
+                    <input
+                        type="checkbox"
+                        class="checkbox-input"
+                        id="vad-enabled"
+                        .checked=${this.vadEnabled}
+                        @change=${this.handleVadChange}
+                    />
+                    <label for="vad-enabled" class="checkbox-label">Skip silent audio (Voice Activity Detection)</label>
+                </div>
+                <div class="form-description" style="margin-left: 24px; margin-top: -8px;">
+                    Stops sending audio to the transcriber during silence to save free-tier usage.
+                    Turn off if quiet speech ever gets cut. Applies on your next session.
+                </div>
+                <div class="checkbox-group">
+                    <input
+                        type="checkbox"
+                        class="checkbox-input"
+                        id="local-transcription"
+                        .checked=${this.transcriptionMode === 'local'}
+                        @change=${this.handleTranscriptionModeChange}
+                    />
+                    <label for="local-transcription" class="checkbox-label">Local transcription (on-device, experimental)</label>
+                </div>
+                <div class="form-description" style="margin-left: 24px; margin-top: -8px;">
+                    Transcribes the interviewer on your machine with whisper.cpp — free, private, and
+                    no Live-API usage (answers still use Gemini). First run downloads a model (~75MB)
+                    and needs a one-time build. Applies on your next session.
                 </div>
             </div>
         `;

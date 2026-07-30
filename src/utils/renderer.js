@@ -1,15 +1,26 @@
 // renderer.js
 const { ipcRenderer } = require('electron');
+// NOTE: renderer.js is loaded as a classic <script> from src/index.html, so
+// relative require() resolves relative to the HTML file's directory (src/),
+// NOT this file's directory. Hence './config/models' and './renderer/*'.
+// (The required modules are real CommonJS modules and resolve normally.)
+const { AUDIO, IMAGE } = require('./config/models');
+const { storage } = require('./renderer/storageClient');
+const { theme } = require('./renderer/theme');
+const { createVadGate } = require('./renderer/vad');
 
 let mediaStream = null;
 let screenshotInterval = null;
 let audioContext = null;
 let audioProcessor = null;
 let micAudioProcessor = null;
+let candidateCueContext = null;
+let candidateCueProcessor = null;
+let candidateCueStream = null;
 let audioBuffer = [];
-const SAMPLE_RATE = 24000;
-const AUDIO_CHUNK_DURATION = 0.1; // seconds
-const BUFFER_SIZE = 4096; // Increased buffer size for smoother audio
+const SAMPLE_RATE = AUDIO.sampleRate;
+const AUDIO_CHUNK_DURATION = AUDIO.chunkDurationSec; // seconds
+const BUFFER_SIZE = AUDIO.bufferSize; // ScriptProcessor buffer size
 
 let hiddenVideo = null;
 let offscreenCanvas = null;
@@ -18,96 +29,6 @@ let currentImageQuality = 'medium'; // Store current image quality for manual sc
 
 const isLinux = process.platform === 'linux';
 const isMacOS = process.platform === 'darwin';
-
-// ============ STORAGE API ============
-// Wrapper for IPC-based storage access
-const storage = {
-    // Config
-    async getConfig() {
-        const result = await ipcRenderer.invoke('storage:get-config');
-        return result.success ? result.data : {};
-    },
-    async setConfig(config) {
-        return ipcRenderer.invoke('storage:set-config', config);
-    },
-    async updateConfig(key, value) {
-        return ipcRenderer.invoke('storage:update-config', key, value);
-    },
-
-    // Credentials
-    async getCredentials() {
-        const result = await ipcRenderer.invoke('storage:get-credentials');
-        return result.success ? result.data : {};
-    },
-    async setCredentials(credentials) {
-        return ipcRenderer.invoke('storage:set-credentials', credentials);
-    },
-    async getApiKey() {
-        const result = await ipcRenderer.invoke('storage:get-api-key');
-        return result.success ? result.data : '';
-    },
-    async setApiKey(apiKey) {
-        return ipcRenderer.invoke('storage:set-api-key', apiKey);
-    },
-    async getFallbackApiKey() {
-        const result = await ipcRenderer.invoke('storage:get-fallback-api-key');
-        return result.success ? result.data : '';
-    },
-    async setFallbackApiKey(fallbackApiKey) {
-        return ipcRenderer.invoke('storage:set-fallback-api-key', fallbackApiKey);
-    },
-
-    // Preferences
-    async getPreferences() {
-        const result = await ipcRenderer.invoke('storage:get-preferences');
-        return result.success ? result.data : {};
-    },
-    async setPreferences(preferences) {
-        return ipcRenderer.invoke('storage:set-preferences', preferences);
-    },
-    async updatePreference(key, value) {
-        return ipcRenderer.invoke('storage:update-preference', key, value);
-    },
-
-    // Keybinds
-    async getKeybinds() {
-        const result = await ipcRenderer.invoke('storage:get-keybinds');
-        return result.success ? result.data : null;
-    },
-    async setKeybinds(keybinds) {
-        return ipcRenderer.invoke('storage:set-keybinds', keybinds);
-    },
-
-    // Sessions (History)
-    async getAllSessions() {
-        const result = await ipcRenderer.invoke('storage:get-all-sessions');
-        return result.success ? result.data : [];
-    },
-    async getSession(sessionId) {
-        const result = await ipcRenderer.invoke('storage:get-session', sessionId);
-        return result.success ? result.data : null;
-    },
-    async saveSession(sessionId, data) {
-        return ipcRenderer.invoke('storage:save-session', sessionId, data);
-    },
-    async deleteSession(sessionId) {
-        return ipcRenderer.invoke('storage:delete-session', sessionId);
-    },
-    async deleteAllSessions() {
-        return ipcRenderer.invoke('storage:delete-all-sessions');
-    },
-
-    // Clear all
-    async clearAll() {
-        return ipcRenderer.invoke('storage:clear-all');
-    },
-
-    // Limits
-    async getTodayLimits() {
-        const result = await ipcRenderer.invoke('storage:get-today-limits');
-        return result.success ? result.data : { flash: { count: 0 }, flashLite: { count: 0 } };
-    }
-};
 
 // Cache for preferences to avoid async calls in hot paths
 let preferencesCache = null;
@@ -166,6 +87,7 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
     // Refresh preferences cache
     await loadPreferencesCache();
     const audioMode = preferencesCache.audioMode || 'speaker_only';
+    const triggerMode = preferencesCache.triggerMode || 'candidate';
 
     try {
         if (isMacOS) {
@@ -190,7 +112,7 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
 
             console.log('macOS screen capture started - audio handled by SystemAudioDump');
 
-            if (audioMode === 'mic_only' || audioMode === 'both') {
+            if ((audioMode === 'mic_only' || audioMode === 'both') && triggerMode !== 'candidate') {
                 let micStream = null;
                 try {
                     micStream = await navigator.mediaDevices.getUserMedia({
@@ -247,7 +169,7 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
             }
 
             // Additionally get microphone input for Linux based on audio mode
-            if (audioMode === 'mic_only' || audioMode === 'both') {
+            if ((audioMode === 'mic_only' || audioMode === 'both') && triggerMode !== 'candidate') {
                 let micStream = null;
                 try {
                     micStream = await navigator.mediaDevices.getUserMedia({
@@ -294,7 +216,7 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
             // Setup audio processing for Windows loopback audio only
             setupWindowsLoopbackProcessing();
 
-            if (audioMode === 'mic_only' || audioMode === 'both') {
+            if ((audioMode === 'mic_only' || audioMode === 'both') && triggerMode !== 'candidate') {
                 let micStream = null;
                 try {
                     micStream = await navigator.mediaDevices.getUserMedia({
@@ -321,6 +243,23 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
             videoTrack: mediaStream.getVideoTracks()[0]?.getSettings(),
         });
 
+        // Stall-and-Fetch: in candidate trigger mode, capture the mic LOCALLY to
+        // detect when you start answering (the cue to generate). This mic is used
+        // only for voice-onset detection — it is never transcribed, so the
+        // question transcript stays clean (interviewer/system audio only).
+        if (triggerMode === 'candidate') {
+            try {
+                const cueStream = await navigator.mediaDevices.getUserMedia({
+                    audio: { sampleRate: SAMPLE_RATE, channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+                    video: false,
+                });
+                setupCandidateCueDetector(cueStream);
+                console.log('Candidate voice-cue detector active (mic, local only)');
+            } catch (cueErr) {
+                console.warn('Candidate cue mic unavailable (manual hotkey/fallback still work):', cueErr);
+            }
+        }
+
         // Manual mode only - screenshots captured on demand via shortcut
         console.log('Manual mode enabled - screenshots will be captured on demand only');
     } catch (err) {
@@ -329,104 +268,147 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
     }
 }
 
+// Core audio pipeline: tap a MediaStream, downmix to mono PCM in fixed-size
+// chunks, and stream each chunk to the main process on `ipcChannel`. Returns
+// the created AudioContext + ScriptProcessor so callers can store them for
+// cleanup. (Previously this exact logic was copy-pasted three times.)
+function rmsInt16(int16) {
+    let sum = 0;
+    for (let i = 0; i < int16.length; i++) sum += int16[i] * int16[i];
+    return int16.length ? Math.sqrt(sum / int16.length) : 0;
+}
+
+function createAudioProcessor(stream, ipcChannel) {
+    const context = new AudioContext({ sampleRate: SAMPLE_RATE });
+    const source = context.createMediaStreamSource(stream);
+    const processor = context.createScriptProcessor(BUFFER_SIZE, 1, 1);
+
+    let buffer = [];
+    const samplesPerChunk = SAMPLE_RATE * AUDIO_CHUNK_DURATION;
+    const chunkMs = AUDIO_CHUNK_DURATION * 1000;
+
+    // Per-processor VAD gate (drops idle silence; keeps pre-roll + hangover).
+    const vad = AUDIO.vad || {};
+    const gate = createVadGate({
+        rmsThreshold: vad.rmsThreshold,
+        hangoverMs: vad.hangoverMs,
+        prerollChunks: vad.prerollChunks,
+        chunkMs,
+    });
+
+    const send = b64 => ipcRenderer.invoke(ipcChannel, { data: b64, mimeType: AUDIO.mimeType });
+
+    processor.onaudioprocess = async e => {
+        const inputData = e.inputBuffer.getChannelData(0);
+        buffer.push(...inputData);
+
+        // Process audio in chunks
+        while (buffer.length >= samplesPerChunk) {
+            const chunk = buffer.splice(0, samplesPerChunk);
+            const pcmData16 = convertFloat32ToInt16(chunk);
+            const base64Data = arrayBufferToBase64(pcmData16.buffer);
+
+            // VAD off (config or user pref) -> stream everything, as before.
+            const vadOn = vad.enabled && (preferencesCache ? preferencesCache.vadEnabled !== false : true);
+            if (!vadOn) {
+                await send(base64Data);
+                continue;
+            }
+
+            for (const c of gate.push(base64Data, rmsInt16(pcmData16))) {
+                await send(c);
+            }
+        }
+    };
+
+    source.connect(processor);
+    processor.connect(context.destination);
+    return { context, processor };
+}
+
+// Microphone capture — sent on its own channel so the main process can
+// distinguish mic from system audio.
 function setupLinuxMicProcessing(micStream) {
-    // Setup microphone audio processing for Linux
-    const micAudioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
-    const micSource = micAudioContext.createMediaStreamSource(micStream);
-    const micProcessor = micAudioContext.createScriptProcessor(BUFFER_SIZE, 1, 1);
-
-    let audioBuffer = [];
-    const samplesPerChunk = SAMPLE_RATE * AUDIO_CHUNK_DURATION;
-
-    micProcessor.onaudioprocess = async e => {
-        const inputData = e.inputBuffer.getChannelData(0);
-        audioBuffer.push(...inputData);
-
-        // Process audio in chunks
-        while (audioBuffer.length >= samplesPerChunk) {
-            const chunk = audioBuffer.splice(0, samplesPerChunk);
-            const pcmData16 = convertFloat32ToInt16(chunk);
-            const base64Data = arrayBufferToBase64(pcmData16.buffer);
-
-            await ipcRenderer.invoke('send-mic-audio-content', {
-                data: base64Data,
-                mimeType: 'audio/pcm;rate=24000',
-            });
-        }
-    };
-
-    micSource.connect(micProcessor);
-    micProcessor.connect(micAudioContext.destination);
-
-    // Store processor reference for cleanup
-    micAudioProcessor = micProcessor;
+    const { processor } = createAudioProcessor(micStream, 'send-mic-audio-content');
+    micAudioProcessor = processor;
 }
 
+// System / loopback audio capture (Linux getDisplayMedia, Windows loopback).
 function setupLinuxSystemAudioProcessing() {
-    // Setup system audio processing for Linux (from getDisplayMedia)
-    audioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
-    const source = audioContext.createMediaStreamSource(mediaStream);
-    audioProcessor = audioContext.createScriptProcessor(BUFFER_SIZE, 1, 1);
+    const { context, processor } = createAudioProcessor(mediaStream, 'send-audio-content');
+    audioContext = context;
+    audioProcessor = processor;
+}
 
-    let audioBuffer = [];
+// Windows loopback uses the same system-audio pipeline.
+const setupWindowsLoopbackProcessing = setupLinuxSystemAudioProcessing;
+
+// Stall-and-Fetch candidate cue: watch the mic locally and fire a one-shot
+// "candidate-voice-onset" to the main process when the user starts speaking.
+// Audio is never sent anywhere — only the onset event. Debounced so continuous
+// talking doesn't spam, and re-armed after a short silence.
+function setupCandidateCueDetector(stream) {
+    const context = new AudioContext({ sampleRate: SAMPLE_RATE });
+    const source = context.createMediaStreamSource(stream);
+    const processor = context.createScriptProcessor(BUFFER_SIZE, 1, 1);
+
+    const threshold = (AUDIO.vad && AUDIO.vad.rmsThreshold) || 500;
+    const chunkMs = AUDIO_CHUNK_DURATION * 1000;
     const samplesPerChunk = SAMPLE_RATE * AUDIO_CHUNK_DURATION;
+    const ONSET_MIN_MS = 200; // sustained voice before it counts as onset
+    const RESET_SILENCE_MS = 600; // silence needed to re-arm for the next onset
+    const ONSET_DEBOUNCE_MS = 1500; // minimum gap between onset events
 
-    audioProcessor.onaudioprocess = async e => {
+    let buffer = [];
+    let voicedMs = 0;
+    let silenceMs = 0;
+    let speaking = false;
+    let lastOnset = 0;
+
+    processor.onaudioprocess = e => {
         const inputData = e.inputBuffer.getChannelData(0);
-        audioBuffer.push(...inputData);
+        buffer.push(...inputData);
 
-        // Process audio in chunks
-        while (audioBuffer.length >= samplesPerChunk) {
-            const chunk = audioBuffer.splice(0, samplesPerChunk);
-            const pcmData16 = convertFloat32ToInt16(chunk);
-            const base64Data = arrayBufferToBase64(pcmData16.buffer);
+        while (buffer.length >= samplesPerChunk) {
+            const chunk = buffer.splice(0, samplesPerChunk);
+            const energy = rmsInt16(convertFloat32ToInt16(chunk));
 
-            await ipcRenderer.invoke('send-audio-content', {
-                data: base64Data,
-                mimeType: 'audio/pcm;rate=24000',
-            });
+            if (energy >= threshold) {
+                voicedMs += chunkMs;
+                silenceMs = 0;
+                if (!speaking && voicedMs >= ONSET_MIN_MS) {
+                    speaking = true;
+                    const now = Date.now();
+                    if (now - lastOnset >= ONSET_DEBOUNCE_MS) {
+                        lastOnset = now;
+                        ipcRenderer.send('candidate-voice-onset');
+                        console.log('Candidate voice onset → requesting answer');
+                    }
+                }
+            } else {
+                silenceMs += chunkMs;
+                voicedMs = 0;
+                if (speaking && silenceMs >= RESET_SILENCE_MS) speaking = false;
+            }
         }
     };
 
-    source.connect(audioProcessor);
-    audioProcessor.connect(audioContext.destination);
+    source.connect(processor);
+    processor.connect(context.destination);
+    candidateCueContext = context;
+    candidateCueProcessor = processor;
+    candidateCueStream = stream;
 }
 
-function setupWindowsLoopbackProcessing() {
-    // Setup audio processing for Windows loopback audio only
-    audioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
-    const source = audioContext.createMediaStreamSource(mediaStream);
-    audioProcessor = audioContext.createScriptProcessor(BUFFER_SIZE, 1, 1);
+// Lazily create the hidden <video> + offscreen <canvas> bound to the capture
+// stream, then confirm the video actually has frames. Returns false if there's
+// no stream or the video isn't ready yet.
+async function ensureCaptureSurface() {
+    if (!mediaStream) {
+        console.error('No media stream available');
+        return false;
+    }
 
-    let audioBuffer = [];
-    const samplesPerChunk = SAMPLE_RATE * AUDIO_CHUNK_DURATION;
-
-    audioProcessor.onaudioprocess = async e => {
-        const inputData = e.inputBuffer.getChannelData(0);
-        audioBuffer.push(...inputData);
-
-        // Process audio in chunks
-        while (audioBuffer.length >= samplesPerChunk) {
-            const chunk = audioBuffer.splice(0, samplesPerChunk);
-            const pcmData16 = convertFloat32ToInt16(chunk);
-            const base64Data = arrayBufferToBase64(pcmData16.buffer);
-
-            await ipcRenderer.invoke('send-audio-content', {
-                data: base64Data,
-                mimeType: 'audio/pcm;rate=24000',
-            });
-        }
-    };
-
-    source.connect(audioProcessor);
-    audioProcessor.connect(audioContext.destination);
-}
-
-async function captureScreenshot(imageQuality = 'medium', isManual = false) {
-    console.log(`Capturing ${isManual ? 'manual' : 'automated'} screenshot...`);
-    if (!mediaStream) return;
-
-    // Lazy init of video element
     if (!hiddenVideo) {
         hiddenVideo = document.createElement('video');
         hiddenVideo.srcObject = mediaStream;
@@ -439,79 +421,59 @@ async function captureScreenshot(imageQuality = 'medium', isManual = false) {
             hiddenVideo.onloadedmetadata = () => resolve();
         });
 
-        // Lazy init of canvas based on video dimensions
+        // Lazy init of canvas, downscaled so the longest side is at most
+        // IMAGE.maxDimension (aspect ratio preserved). drawImage() scales the
+        // full video frame into this smaller canvas, shrinking the payload and
+        // vision-token cost. Frames already small enough are left as-is.
+        const vw = hiddenVideo.videoWidth;
+        const vh = hiddenVideo.videoHeight;
+        const scale = Math.min(1, IMAGE.maxDimension / Math.max(vw, vh));
         offscreenCanvas = document.createElement('canvas');
-        offscreenCanvas.width = hiddenVideo.videoWidth;
-        offscreenCanvas.height = hiddenVideo.videoHeight;
+        offscreenCanvas.width = Math.round(vw * scale);
+        offscreenCanvas.height = Math.round(vh * scale);
         offscreenContext = offscreenCanvas.getContext('2d');
     }
 
-    // Check if video is ready
     if (hiddenVideo.readyState < 2) {
         console.warn('Video not ready yet, skipping screenshot');
-        return;
+        return false;
     }
 
+    return true;
+}
+
+function jpegQualityFor(quality) {
+    return IMAGE.quality[quality] ?? IMAGE.quality[IMAGE.defaultQuality];
+}
+
+// Draw the current video frame and encode it to base64 JPEG at the given named
+// quality. Resolves to null on any failure.
+function captureFrameBase64(quality) {
     offscreenContext.drawImage(hiddenVideo, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
 
-    // Check if image was drawn properly by sampling a pixel
-    const imageData = offscreenContext.getImageData(0, 0, 1, 1);
-    const isBlank = imageData.data.every((value, index) => {
-        // Check if all pixels are black (0,0,0) or transparent
-        return index === 3 ? true : value === 0;
+    return new Promise(resolve => {
+        offscreenCanvas.toBlob(
+            blob => {
+                if (!blob) {
+                    console.error('Failed to create blob from canvas');
+                    return resolve(null);
+                }
+
+                const reader = new FileReader();
+                reader.onloadend = () => {
+                    const base64data = reader.result.split(',')[1];
+                    if (!base64data || base64data.length < 100) {
+                        console.error('Invalid base64 data generated');
+                        return resolve(null);
+                    }
+                    resolve(base64data);
+                };
+                reader.readAsDataURL(blob);
+            },
+            'image/jpeg',
+            jpegQualityFor(quality)
+        );
     });
-
-    if (isBlank) {
-        console.warn('Screenshot appears to be blank/black');
-    }
-
-    let qualityValue;
-    switch (imageQuality) {
-        case 'high':
-            qualityValue = 0.9;
-            break;
-        case 'medium':
-            qualityValue = 0.7;
-            break;
-        case 'low':
-            qualityValue = 0.5;
-            break;
-        default:
-            qualityValue = 0.7; // Default to medium
-    }
-
-    offscreenCanvas.toBlob(
-        async blob => {
-            if (!blob) {
-                console.error('Failed to create blob from canvas');
-                return;
-            }
-
-            const reader = new FileReader();
-            reader.onloadend = async () => {
-                const base64data = reader.result.split(',')[1];
-
-                // Validate base64 data
-                if (!base64data || base64data.length < 100) {
-                    console.error('Invalid base64 data generated');
-                    return;
-                }
-
-                const result = await ipcRenderer.invoke('send-image-content', {
-                    data: base64data,
-                });
-
-                if (result.success) {
-                    console.log(`Image sent successfully (${offscreenCanvas.width}x${offscreenCanvas.height})`);
-                } else {
-                    console.error('Failed to send image:', result.error);
-                }
-            };
-            reader.readAsDataURL(blob);
-        },
-        'image/jpeg',
-        qualityValue
-    );
 }
 
 const MANUAL_SCREENSHOT_PROMPT = `Help me on this page, give me the answer no bs, complete answer.
@@ -519,93 +481,43 @@ So if its a code question, give me the approach in few bullet points, then the e
 If its a question about the website, give me the answer no bs, complete answer.
 If its a mcq question, give me the answer no bs, complete answer.`;
 
+// Tracks the last frame we sent, to skip accidental rapid duplicates.
+let lastScreenshotData = null;
+let lastScreenshotTs = 0;
+
 async function captureManualScreenshot(imageQuality = null) {
     console.log('Manual screenshot triggered');
     const quality = imageQuality || currentImageQuality;
 
-    if (!mediaStream) {
-        console.error('No media stream available');
+    if (!(await ensureCaptureSurface())) return;
+
+    const base64data = await captureFrameBase64(quality);
+    if (!base64data) return;
+
+    // Dedupe: if this is the exact same frame as the last one and it was sent
+    // very recently, skip it (a double-trigger on a static screen) so we don't
+    // spend vision quota twice. Intentional re-asks after the window still go.
+    const now = Date.now();
+    if (base64data === lastScreenshotData && now - lastScreenshotTs < IMAGE.dedupeWindowMs) {
+        console.log('Skipping duplicate screenshot (identical frame within dedupe window)');
         return;
     }
+    lastScreenshotData = base64data;
+    lastScreenshotTs = now;
 
-    // Lazy init of video element
-    if (!hiddenVideo) {
-        hiddenVideo = document.createElement('video');
-        hiddenVideo.srcObject = mediaStream;
-        hiddenVideo.muted = true;
-        hiddenVideo.playsInline = true;
-        await hiddenVideo.play();
+    // Send image with prompt to HTTP API (response streams via IPC events)
+    const result = await ipcRenderer.invoke('send-image-content', {
+        data: base64data,
+        prompt: MANUAL_SCREENSHOT_PROMPT,
+    });
 
-        await new Promise(resolve => {
-            if (hiddenVideo.readyState >= 2) return resolve();
-            hiddenVideo.onloadedmetadata = () => resolve();
-        });
-
-        // Lazy init of canvas based on video dimensions
-        offscreenCanvas = document.createElement('canvas');
-        offscreenCanvas.width = hiddenVideo.videoWidth;
-        offscreenCanvas.height = hiddenVideo.videoHeight;
-        offscreenContext = offscreenCanvas.getContext('2d');
+    if (result.success) {
+        console.log(`Image response completed from ${result.model}`);
+        // Response already displayed via streaming events (new-response/update-response)
+    } else {
+        console.error('Failed to get image response:', result.error);
+        jarvis.addNewResponse(`Error: ${result.error}`);
     }
-
-    // Check if video is ready
-    if (hiddenVideo.readyState < 2) {
-        console.warn('Video not ready yet, skipping screenshot');
-        return;
-    }
-
-    offscreenContext.drawImage(hiddenVideo, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
-
-    let qualityValue;
-    switch (quality) {
-        case 'high':
-            qualityValue = 0.9;
-            break;
-        case 'medium':
-            qualityValue = 0.7;
-            break;
-        case 'low':
-            qualityValue = 0.5;
-            break;
-        default:
-            qualityValue = 0.7;
-    }
-
-    offscreenCanvas.toBlob(
-        async blob => {
-            if (!blob) {
-                console.error('Failed to create blob from canvas');
-                return;
-            }
-
-            const reader = new FileReader();
-            reader.onloadend = async () => {
-                const base64data = reader.result.split(',')[1];
-
-                if (!base64data || base64data.length < 100) {
-                    console.error('Invalid base64 data generated');
-                    return;
-                }
-
-                // Send image with prompt to HTTP API (response streams via IPC events)
-                const result = await ipcRenderer.invoke('send-image-content', {
-                    data: base64data,
-                    prompt: MANUAL_SCREENSHOT_PROMPT,
-                });
-
-                if (result.success) {
-                    console.log(`Image response completed from ${result.model}`);
-                    // Response already displayed via streaming events (new-response/update-response)
-                } else {
-                    console.error('Failed to get image response:', result.error);
-                    jarvis.addNewResponse(`Error: ${result.error}`);
-                }
-            };
-            reader.readAsDataURL(blob);
-        },
-        'image/jpeg',
-        qualityValue
-    );
 }
 
 // Expose functions to global scope for external access
@@ -626,6 +538,20 @@ function stopCapture() {
     if (micAudioProcessor) {
         micAudioProcessor.disconnect();
         micAudioProcessor = null;
+    }
+
+    // Clean up the candidate voice-cue detector (Stall-and-Fetch)
+    if (candidateCueProcessor) {
+        candidateCueProcessor.disconnect();
+        candidateCueProcessor = null;
+    }
+    if (candidateCueContext) {
+        candidateCueContext.close();
+        candidateCueContext = null;
+    }
+    if (candidateCueStream) {
+        candidateCueStream.getTracks().forEach(track => track.stop());
+        candidateCueStream = null;
     }
 
     if (audioContext) {
@@ -734,194 +660,6 @@ function handleShortcut(shortcutKey) {
 
 // Create reference to the main app element
 const jarvisApp = document.querySelector('jarvis-app');
-
-// ============ THEME SYSTEM ============
-const theme = {
-    themes: {
-        dark: {
-            background: '#1e1e1e',
-            text: '#e0e0e0', textSecondary: '#a0a0a0', textMuted: '#6b6b6b',
-            border: '#333333', accent: '#ffffff',
-            btnPrimaryBg: '#ffffff', btnPrimaryText: '#000000', btnPrimaryHover: '#e0e0e0',
-            tooltipBg: '#1a1a1a', tooltipText: '#ffffff',
-            keyBg: 'rgba(255,255,255,0.1)'
-        },
-        light: {
-            background: '#ffffff',
-            text: '#1a1a1a', textSecondary: '#555555', textMuted: '#888888',
-            border: '#e0e0e0', accent: '#000000',
-            btnPrimaryBg: '#1a1a1a', btnPrimaryText: '#ffffff', btnPrimaryHover: '#333333',
-            tooltipBg: '#1a1a1a', tooltipText: '#ffffff',
-            keyBg: 'rgba(0,0,0,0.1)'
-        },
-        midnight: {
-            background: '#0d1117',
-            text: '#c9d1d9', textSecondary: '#8b949e', textMuted: '#6e7681',
-            border: '#30363d', accent: '#58a6ff',
-            btnPrimaryBg: '#58a6ff', btnPrimaryText: '#0d1117', btnPrimaryHover: '#79b8ff',
-            tooltipBg: '#161b22', tooltipText: '#c9d1d9',
-            keyBg: 'rgba(88,166,255,0.15)'
-        },
-        sepia: {
-            background: '#f4ecd8',
-            text: '#5c4b37', textSecondary: '#7a6a56', textMuted: '#998875',
-            border: '#d4c8b0', accent: '#8b4513',
-            btnPrimaryBg: '#5c4b37', btnPrimaryText: '#f4ecd8', btnPrimaryHover: '#7a6a56',
-            tooltipBg: '#5c4b37', tooltipText: '#f4ecd8',
-            keyBg: 'rgba(92,75,55,0.15)'
-        },
-        nord: {
-            background: '#2e3440',
-            text: '#eceff4', textSecondary: '#d8dee9', textMuted: '#4c566a',
-            border: '#3b4252', accent: '#88c0d0',
-            btnPrimaryBg: '#88c0d0', btnPrimaryText: '#2e3440', btnPrimaryHover: '#8fbcbb',
-            tooltipBg: '#3b4252', tooltipText: '#eceff4',
-            keyBg: 'rgba(136,192,208,0.15)'
-        },
-        dracula: {
-            background: '#282a36',
-            text: '#f8f8f2', textSecondary: '#bd93f9', textMuted: '#6272a4',
-            border: '#44475a', accent: '#ff79c6',
-            btnPrimaryBg: '#ff79c6', btnPrimaryText: '#282a36', btnPrimaryHover: '#ff92d0',
-            tooltipBg: '#44475a', tooltipText: '#f8f8f2',
-            keyBg: 'rgba(255,121,198,0.15)'
-        },
-        abyss: {
-            background: '#0a0a0a',
-            text: '#d4d4d4', textSecondary: '#808080', textMuted: '#505050',
-            border: '#1a1a1a', accent: '#ffffff',
-            btnPrimaryBg: '#ffffff', btnPrimaryText: '#0a0a0a', btnPrimaryHover: '#d4d4d4',
-            tooltipBg: '#141414', tooltipText: '#d4d4d4',
-            keyBg: 'rgba(255,255,255,0.08)'
-        }
-    },
-
-    current: 'dark',
-
-    get(name) {
-        return this.themes[name] || this.themes.dark;
-    },
-
-    getAll() {
-        const names = {
-            dark: 'Dark',
-            light: 'Light',
-            midnight: 'Midnight Blue',
-            sepia: 'Sepia',
-            nord: 'Nord',
-            dracula: 'Dracula',
-            abyss: 'Abyss'
-        };
-        return Object.keys(this.themes).map(key => ({
-            value: key,
-            name: names[key] || key,
-            colors: this.themes[key]
-        }));
-    },
-
-    hexToRgb(hex) {
-        const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
-        return result ? {
-            r: parseInt(result[1], 16),
-            g: parseInt(result[2], 16),
-            b: parseInt(result[3], 16)
-        } : { r: 30, g: 30, b: 30 };
-    },
-
-    lightenColor(rgb, amount) {
-        return {
-            r: Math.min(255, rgb.r + amount),
-            g: Math.min(255, rgb.g + amount),
-            b: Math.min(255, rgb.b + amount)
-        };
-    },
-
-    darkenColor(rgb, amount) {
-        return {
-            r: Math.max(0, rgb.r - amount),
-            g: Math.max(0, rgb.g - amount),
-            b: Math.max(0, rgb.b - amount)
-        };
-    },
-
-    applyBackgrounds(backgroundColor, alpha = 0.8) {
-        const root = document.documentElement;
-        const baseRgb = this.hexToRgb(backgroundColor);
-
-        // For light themes, darken; for dark themes, lighten
-        const isLight = (baseRgb.r + baseRgb.g + baseRgb.b) / 3 > 128;
-        const adjust = isLight ? this.darkenColor.bind(this) : this.lightenColor.bind(this);
-
-        const secondary = adjust(baseRgb, 7);
-        const tertiary = adjust(baseRgb, 15);
-        const hover = adjust(baseRgb, 20);
-
-        root.style.setProperty('--header-background', `rgba(${baseRgb.r}, ${baseRgb.g}, ${baseRgb.b}, ${alpha})`);
-        root.style.setProperty('--main-content-background', `rgba(${baseRgb.r}, ${baseRgb.g}, ${baseRgb.b}, ${alpha})`);
-        root.style.setProperty('--bg-primary', `rgba(${baseRgb.r}, ${baseRgb.g}, ${baseRgb.b}, ${alpha})`);
-        root.style.setProperty('--bg-secondary', `rgba(${secondary.r}, ${secondary.g}, ${secondary.b}, ${alpha})`);
-        root.style.setProperty('--bg-tertiary', `rgba(${tertiary.r}, ${tertiary.g}, ${tertiary.b}, ${alpha})`);
-        root.style.setProperty('--bg-hover', `rgba(${hover.r}, ${hover.g}, ${hover.b}, ${alpha})`);
-        root.style.setProperty('--input-background', `rgba(${tertiary.r}, ${tertiary.g}, ${tertiary.b}, ${alpha})`);
-        root.style.setProperty('--input-focus-background', `rgba(${tertiary.r}, ${tertiary.g}, ${tertiary.b}, ${alpha})`);
-        root.style.setProperty('--hover-background', `rgba(${hover.r}, ${hover.g}, ${hover.b}, ${alpha})`);
-        root.style.setProperty('--scrollbar-background', `rgba(${baseRgb.r}, ${baseRgb.g}, ${baseRgb.b}, ${alpha})`);
-    },
-
-    apply(themeName, alpha = 0.8) {
-        const colors = this.get(themeName);
-        this.current = themeName;
-        const root = document.documentElement;
-
-        // Text colors
-        root.style.setProperty('--text-color', colors.text);
-        root.style.setProperty('--text-secondary', colors.textSecondary);
-        root.style.setProperty('--text-muted', colors.textMuted);
-        // Border colors
-        root.style.setProperty('--border-color', colors.border);
-        root.style.setProperty('--border-default', colors.accent);
-        // Misc
-        root.style.setProperty('--placeholder-color', colors.textMuted);
-        root.style.setProperty('--scrollbar-thumb', colors.border);
-        root.style.setProperty('--scrollbar-thumb-hover', colors.textMuted);
-        root.style.setProperty('--key-background', colors.keyBg);
-        // Primary button
-        root.style.setProperty('--btn-primary-bg', colors.btnPrimaryBg);
-        root.style.setProperty('--btn-primary-text', colors.btnPrimaryText);
-        root.style.setProperty('--btn-primary-hover', colors.btnPrimaryHover);
-        // Start button (same as primary)
-        root.style.setProperty('--start-button-background', colors.btnPrimaryBg);
-        root.style.setProperty('--start-button-color', colors.btnPrimaryText);
-        root.style.setProperty('--start-button-hover-background', colors.btnPrimaryHover);
-        // Tooltip
-        root.style.setProperty('--tooltip-bg', colors.tooltipBg);
-        root.style.setProperty('--tooltip-text', colors.tooltipText);
-        // Error color (stays constant)
-        root.style.setProperty('--error-color', '#f14c4c');
-        root.style.setProperty('--success-color', '#4caf50');
-
-        // Also apply background colors from theme
-        this.applyBackgrounds(colors.background, alpha);
-    },
-
-    async load() {
-        try {
-            const prefs = await storage.getPreferences();
-            const themeName = prefs.theme || 'dark';
-            const alpha = prefs.backgroundTransparency ?? 0.8;
-            this.apply(themeName, alpha);
-            return themeName;
-        } catch (err) {
-            this.apply('dark');
-            return 'dark';
-        }
-    },
-
-    async save(themeName) {
-        await storage.updatePreference('theme', themeName);
-        this.apply(themeName);
-    }
-};
 
 // Consolidated jarvis object - all functions in one place
 const jarvis = {
