@@ -2,6 +2,7 @@
 // pasted text), list, enable/disable, remove, clear, and a debug query preview.
 // All handlers return { success, ... } and never throw across the boundary.
 
+const path = require('path');
 const { ipcMain, dialog, BrowserWindow } = require('electron');
 const store = require('../rag/store');
 const ingest = require('../rag/ingest');
@@ -10,6 +11,25 @@ const { RAG } = require('../config/rag');
 
 function snapshot() {
     return { data: store.listSources(), stats: store.getStats() };
+}
+
+// Everything below crosses the renderer -> main boundary, so it is untrusted
+// input: validate types, cap sizes, and only accept absolute paths whose
+// extension we actually support (ingest reads these files off disk).
+const MAX_PATHS_PER_DROP = 50;
+const ALLOWED_EXTENSIONS = new Set(RAG.textExtensions.concat(RAG.pdfExtensions));
+
+function sanitizePaths(paths) {
+    if (!Array.isArray(paths)) return [];
+    return paths
+        .filter(p => typeof p === 'string' && p.length > 0 && p.length < 4096)
+        .filter(p => path.isAbsolute(p) && !p.includes('\0'))
+        .filter(p => ALLOWED_EXTENSIONS.has(path.extname(p).toLowerCase()))
+        .slice(0, MAX_PATHS_PER_DROP);
+}
+
+function asId(id) {
+    return typeof id === 'string' && id.length > 0 && id.length <= 128 ? id : null;
 }
 
 function setupRagIpcHandlers() {
@@ -25,13 +45,14 @@ function setupRagIpcHandlers() {
     // Open a native file picker, then ingest the chosen files.
     ipcMain.handle('rag:add-files', async () => {
         try {
-            const win = BrowserWindow.getAllWindows()[0];
+            const win = BrowserWindow.getAllWindows()[0] || null;
             const extensions = RAG.textExtensions.concat(RAG.pdfExtensions).map(e => e.replace('.', ''));
-            const res = await dialog.showOpenDialog(win, {
+            const dialogOpts = {
                 title: 'Add knowledge files',
                 properties: ['openFile', 'multiSelections'],
                 filters: [{ name: 'Documents', extensions }],
-            });
+            };
+            const res = win ? await dialog.showOpenDialog(win, dialogOpts) : await dialog.showOpenDialog(dialogOpts);
             if (res.canceled || !res.filePaths.length) {
                 return { success: true, results: [], ...snapshot() };
             }
@@ -46,7 +67,11 @@ function setupRagIpcHandlers() {
     // Ingest already-known paths (drag-and-drop from the renderer).
     ipcMain.handle('rag:add-paths', async (event, paths) => {
         try {
-            const results = await ingest.ingestPaths(Array.isArray(paths) ? paths : []);
+            const safe = sanitizePaths(paths);
+            if (safe.length === 0) {
+                return { success: false, error: 'No supported files in drop', results: [], ...snapshot() };
+            }
+            const results = await ingest.ingestPaths(safe);
             return { success: true, results, ...snapshot() };
         } catch (error) {
             console.error('rag:add-paths error:', error);
@@ -57,7 +82,11 @@ function setupRagIpcHandlers() {
     // Ingest pasted text directly.
     ipcMain.handle('rag:add-text', async (event, name, text) => {
         try {
-            const result = ingest.ingestText(name, text);
+            if (typeof text !== 'string' || !text.trim()) {
+                return { success: false, error: 'Empty text', ...snapshot() };
+            }
+            const safeName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 200) : 'Pasted text';
+            const result = ingest.ingestText(safeName, text);
             return { success: result.success, result, error: result.error, ...snapshot() };
         } catch (error) {
             console.error('rag:add-text error:', error);
@@ -67,7 +96,9 @@ function setupRagIpcHandlers() {
 
     ipcMain.handle('rag:remove', async (event, id) => {
         try {
-            store.removeSource(id);
+            const safeId = asId(id);
+            if (!safeId) return { success: false, error: 'Invalid source id', ...snapshot() };
+            store.removeSource(safeId);
             return { success: true, ...snapshot() };
         } catch (error) {
             console.error('rag:remove error:', error);
@@ -77,7 +108,9 @@ function setupRagIpcHandlers() {
 
     ipcMain.handle('rag:set-enabled', async (event, id, enabled) => {
         try {
-            store.setEnabled(id, enabled);
+            const safeId = asId(id);
+            if (!safeId) return { success: false, error: 'Invalid source id', ...snapshot() };
+            store.setEnabled(safeId, !!enabled);
             return { success: true, ...snapshot() };
         } catch (error) {
             console.error('rag:set-enabled error:', error);

@@ -22,7 +22,52 @@ const MODELS = {
     // Models referenced by the rate-limit accountant / vision path.
     flash: 'gemini-2.5-flash',
     flashLite: 'gemini-2.5-flash-lite',
+
+    // OpenAI-compatible free-tier answer models (see PROVIDERS / ANSWER_CHAIN).
+    groqPrimary: 'openai/gpt-oss-120b',
+    groqLlama70b: 'llama-3.3-70b-versatile',
+    groqLlama8b: 'llama-3.1-8b-instant',
+    cerebrasPrimary: 'llama-3.3-70b',
 };
+
+// ============ ANSWER PROVIDERS (OpenAI-compatible) ============
+// Free-tier providers used for answer generation alongside Gemini. Both speak
+// the OpenAI chat-completions protocol (streaming SSE), so one client
+// (src/ai/providers.js) serves them all. Keys live in credentials.json.
+const PROVIDERS = {
+    groq: {
+        name: 'Groq',
+        baseUrl: 'https://api.groq.com/openai/v1',
+        keyCredential: 'groqApiKey',
+    },
+    cerebras: {
+        name: 'Cerebras',
+        baseUrl: 'https://api.cerebras.ai/v1',
+        keyCredential: 'cerebrasApiKey',
+    },
+};
+
+// The answer cascade, tried in order (legs without an API key are skipped, as
+// are legs the usage accountant knows are exhausted). Gemini sits in the
+// middle as `{ provider: 'gemini' }` — that leg runs the existing multi-key
+// flash/flash-lite logic in answerGenerator.
+//
+// `lean: true` legs get a trimmed system prompt: Groq/Cerebras free tiers have
+// small token-per-minute windows (8-12K) that the full resume+JD prompt
+// (~8K tokens) would blow on every request. Gemini keeps the full prompt (its
+// 250K TPM tolerates it, and its implicit caching rewards a stable prompt).
+const ANSWER_CHAIN = [
+    { provider: 'groq', model: MODELS.groqPrimary, lean: true, extraBody: { reasoning_effort: 'low' } },
+    { provider: 'cerebras', model: MODELS.cerebrasPrimary, lean: true },
+    { provider: 'gemini' },
+    { provider: 'groq', model: MODELS.groqLlama70b, lean: true },
+    { provider: 'groq', model: MODELS.groqLlama8b, lean: true },
+];
+
+// Max characters of the user's custom prompt (resume/JD/notes) included on
+// lean legs. ~6K chars ≈ 1.5K tokens; the rest of that material is in the RAG
+// store and gets retrieved per-question instead.
+const LEAN_PROMPT_MAX_CHARS = 6000;
 
 // ============ RATE LIMITS ============
 // Best-effort free-tier ceilings per model: requests/min (rpm), tokens/min
@@ -37,6 +82,13 @@ const MODELS = {
 const LIMITS = {
     [MODELS.flash]: { rpm: 10, tpm: 250000, rpd: 20 },
     [MODELS.flashLite]: { rpm: 15, tpm: 250000, rpd: 20 },
+    // Groq free tier (official docs, Aug 2026). Limits are per-org; tokens/day
+    // is the binding constraint for our request sizes.
+    [MODELS.groqPrimary]: { rpm: 30, tpm: 8000, rpd: 1000, tpd: 200000 },
+    [MODELS.groqLlama70b]: { rpm: 30, tpm: 12000, rpd: 1000, tpd: 100000 },
+    [MODELS.groqLlama8b]: { rpm: 30, tpm: 6000, rpd: 14400, tpd: 500000 },
+    // Cerebras free tier: 1M tokens/day, 30 RPM, ~60K TPM, 8K context cap.
+    [MODELS.cerebrasPrimary]: { rpm: 30, tpm: 60000, rpd: 14400, tpd: 1000000 },
 };
 
 // ============ TIMING (ms) ============
@@ -123,4 +175,7 @@ module.exports = {
     AUDIO,
     IMAGE,
     TRANSCRIPTION,
+    PROVIDERS,
+    ANSWER_CHAIN,
+    LEAN_PROMPT_MAX_CHARS,
 };

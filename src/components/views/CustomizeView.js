@@ -544,6 +544,7 @@ export class CustomizeView extends LitElement {
         googleSearchEnabled: { type: Boolean },
         vadEnabled: { type: Boolean },
         transcriptionMode: { type: String },
+        triggerMode: { type: String },
         backgroundTransparency: { type: Number },
         fontSize: { type: Number },
         theme: { type: String },
@@ -575,6 +576,8 @@ export class CustomizeView extends LitElement {
         this.vadEnabled = true;
         // Transcription engine default
         this.transcriptionMode = 'cloud';
+        // Answer trigger default (candidate voice cue + silence fallback)
+        this.triggerMode = 'candidate';
 
         // Clear data state
         this.isClearing = false;
@@ -684,6 +687,7 @@ export class CustomizeView extends LitElement {
             this.googleSearchEnabled = prefs.googleSearchEnabled ?? true;
             this.vadEnabled = prefs.vadEnabled ?? true;
             this.transcriptionMode = prefs.transcriptionMode || 'cloud';
+            this.triggerMode = prefs.triggerMode || 'candidate';
             this.backgroundTransparency = prefs.backgroundTransparency ?? 0.8;
             this.fontSize = prefs.fontSize ?? 20;
             this.audioMode = prefs.audioMode ?? 'speaker_only';
@@ -820,6 +824,12 @@ export class CustomizeView extends LitElement {
         this.requestUpdate();
     }
 
+    async handleTriggerModeSelect(e) {
+        this.triggerMode = e.target.value;
+        await jarvis.storage.updatePreference('triggerMode', e.target.value);
+        this.requestUpdate();
+    }
+
     async handleThemeChange(e) {
         this.theme = e.target.value;
         await jarvis.theme.save(this.theme);
@@ -827,26 +837,16 @@ export class CustomizeView extends LitElement {
         this.requestUpdate();
     }
 
+    // Defaults come from src/config/keybinds.js via the jarvis facade — never
+    // redefine them here. A local copy is how emergencyErase silently went
+    // missing from every save.
     getDefaultKeybinds() {
-        const isMac = jarvis.isMacOS || navigator.platform.includes('Mac');
-        return {
-            moveUp: isMac ? 'Alt+Up' : 'Ctrl+Up',
-            moveDown: isMac ? 'Alt+Down' : 'Ctrl+Down',
-            moveLeft: isMac ? 'Alt+Left' : 'Ctrl+Left',
-            moveRight: isMac ? 'Alt+Right' : 'Ctrl+Right',
-            toggleVisibility: isMac ? 'Cmd+\\' : 'Ctrl+\\',
-            toggleClickThrough: isMac ? 'Cmd+M' : 'Ctrl+M',
-            nextStep: isMac ? 'Cmd+Enter' : 'Ctrl+Enter',
-            previousResponse: isMac ? 'Cmd+[' : 'Ctrl+[',
-            nextResponse: isMac ? 'Cmd+]' : 'Ctrl+]',
-            scrollUp: isMac ? 'Cmd+Shift+Up' : 'Ctrl+Shift+Up',
-            scrollDown: isMac ? 'Cmd+Shift+Down' : 'Ctrl+Shift+Down',
-        };
+        return jarvis.keybinds.getDefaults();
     }
 
+    // Main persists + normalizes on receipt (utils/window.js), so we only send.
     async saveKeybinds() {
-        await jarvis.storage.setKeybinds(this.keybinds);
-        // Send to main process to update global shortcuts
+        this.keybinds = jarvis.keybinds.normalize(this.keybinds);
         if (window.require) {
             const { ipcRenderer } = window.require('electron');
             ipcRenderer.send('update-keybinds', this.keybinds);
@@ -861,72 +861,13 @@ export class CustomizeView extends LitElement {
 
     async resetKeybinds() {
         this.keybinds = this.getDefaultKeybinds();
-        await jarvis.storage.setKeybinds(null);
         this.requestUpdate();
-        if (window.require) {
-            const { ipcRenderer } = window.require('electron');
-            ipcRenderer.send('update-keybinds', this.keybinds);
-        }
+        await this.saveKeybinds();
     }
 
+    // Action list (key/name/description) comes from src/config/keybinds.js.
     getKeybindActions() {
-        return [
-            {
-                key: 'moveUp',
-                name: 'Move Window Up',
-                description: 'Move the application window up',
-            },
-            {
-                key: 'moveDown',
-                name: 'Move Window Down',
-                description: 'Move the application window down',
-            },
-            {
-                key: 'moveLeft',
-                name: 'Move Window Left',
-                description: 'Move the application window left',
-            },
-            {
-                key: 'moveRight',
-                name: 'Move Window Right',
-                description: 'Move the application window right',
-            },
-            {
-                key: 'toggleVisibility',
-                name: 'Toggle Window Visibility',
-                description: 'Show/hide the application window',
-            },
-            {
-                key: 'toggleClickThrough',
-                name: 'Toggle Click-through Mode',
-                description: 'Enable/disable click-through functionality',
-            },
-            {
-                key: 'nextStep',
-                name: 'Ask Next Step',
-                description: 'Take screenshot and ask AI for the next step suggestion',
-            },
-            {
-                key: 'previousResponse',
-                name: 'Previous Response',
-                description: 'Navigate to the previous AI response',
-            },
-            {
-                key: 'nextResponse',
-                name: 'Next Response',
-                description: 'Navigate to the next AI response',
-            },
-            {
-                key: 'scrollUp',
-                name: 'Scroll Response Up',
-                description: 'Scroll the AI response content up',
-            },
-            {
-                key: 'scrollDown',
-                name: 'Scroll Response Down',
-                description: 'Scroll the AI response content down',
-            },
-        ];
+        return jarvis.keybinds.actions;
     }
 
     handleKeybindFocus(e) {
@@ -1157,6 +1098,18 @@ export class CustomizeView extends LitElement {
                     </select>
                     <div class="form-description">
                         Choose which audio sources to capture for the AI.
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Answer Trigger</label>
+                    <select class="form-control" .value=${this.triggerMode} @change=${this.handleTriggerModeSelect}>
+                        <option value="candidate">Automatic — when you start speaking (+ silence fallback)</option>
+                        <option value="manual">Manual — only when I ask (double-tap Space / hotkey / button)</option>
+                    </select>
+                    <div class="form-description">
+                        Manual mode never answers on its own: the interviewer's question keeps accumulating in the
+                        transcript bar until you double-tap Space, press the Answer Now hotkey, or click the button.
+                        Best when the interviewer asks long, multi-part questions. Takes effect on the next session.
                     </div>
                 </div>
             </div>

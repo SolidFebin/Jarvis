@@ -202,26 +202,9 @@ function stopMacOSAudioCapture() {
     }
 }
 
-async function sendAudioToGemini(base64Data, geminiSessionRef) {
-    if (!geminiSessionRef.current) return;
-
-    try {
-        process.stdout.write('.');
-        await geminiSessionRef.current.sendRealtimeInput({
-            audio: {
-                data: base64Data,
-                mimeType: AUDIO.mimeType,
-            },
-        });
-    } catch (error) {
-        console.error('Error sending audio to Gemini:', error);
-    }
-}
-
 module.exports = {
     killExistingSystemAudioDump,
     startMacOSAudioCapture,
     stopMacOSAudioCapture,
     convertStereoToMono,
-    sendAudioToGemini,
 };

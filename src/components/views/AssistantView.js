@@ -14,7 +14,8 @@ export class AssistantView extends LitElement {
         }
 
         .response-container {
-            height: calc(100% - 50px);
+            flex: 1;
+            min-height: 0;
             overflow-y: auto;
             font-size: var(--response-font-size, 16px);
             line-height: 1.6;
@@ -32,11 +33,6 @@ export class AssistantView extends LitElement {
 
         .response-container a {
             cursor: pointer;
-        }
-
-        /* Word display (no animation) */
-        .response-container [data-word] {
-            display: inline-block;
         }
 
         /* Markdown styling */
@@ -153,6 +149,102 @@ export class AssistantView extends LitElement {
 
         .response-container::-webkit-scrollbar-thumb:hover {
             background: var(--scrollbar-thumb-hover);
+        }
+
+        /* Live "heard so far" transcript — lets the user verify the captured
+           question before firing the answer. */
+        .transcript-bar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-top: 8px;
+            padding: 6px 10px;
+            background: var(--bg-secondary, rgba(255, 255, 255, 0.04));
+            border: 1px solid var(--border-default, rgba(255, 255, 255, 0.12));
+            border-radius: 8px;
+        }
+
+        .transcript-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #e5484d;
+            flex-shrink: 0;
+            animation: transcript-pulse 1.6s ease-in-out infinite;
+        }
+
+        .transcript-dot.idle {
+            background: var(--text-muted, #808080);
+            animation: none;
+        }
+
+        @keyframes transcript-pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.35; }
+        }
+
+        .transcript-text {
+            flex: 1;
+            font-size: 12px;
+            line-height: 1.45;
+            color: var(--text-color);
+            max-height: 52px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            user-select: text;
+            cursor: text;
+        }
+
+        .transcript-text.placeholder {
+            color: var(--text-muted, #888888);
+            font-style: italic;
+        }
+
+        .transcript-clear-btn {
+            background: transparent;
+            color: var(--text-secondary);
+            border: none;
+            padding: 4px;
+            border-radius: 3px;
+            display: flex;
+            align-items: center;
+            cursor: pointer;
+        }
+
+        .transcript-clear-btn:hover {
+            background: var(--hover-background);
+            color: var(--text-color);
+        }
+
+        .transcript-answer-btn {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            background: var(--btn-primary-bg, #ffffff);
+            color: var(--btn-primary-text, #000000);
+            border: none;
+            padding: 5px 12px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 500;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+
+        .transcript-answer-btn:hover {
+            background: var(--btn-primary-hover, #f0f0f0);
+        }
+
+        .transcript-answer-btn:disabled {
+            opacity: 0.4;
+            cursor: default;
+        }
+
+        .transcript-answer-btn .hint {
+            font-size: 10px;
+            opacity: 0.6;
+            font-family: 'SF Mono', Monaco, monospace;
         }
 
         .text-input-container {
@@ -322,12 +414,8 @@ export class AssistantView extends LitElement {
         selectedProfile: { type: String },
         onSendText: { type: Function },
         shouldAnimateResponse: { type: Boolean },
-        flashCount: { type: Number },
-        flashLiteCount: { type: Number },
-        flashLimit: { type: Number },
-        flashLiteLimit: { type: Number },
-        flashUsage: { type: Object },
-        flashLiteUsage: { type: Object },
+        liveTranscript: { type: String },
+        providerUsage: { type: Array },
     };
 
     constructor() {
@@ -336,12 +424,9 @@ export class AssistantView extends LitElement {
         this.currentResponseIndex = -1;
         this.selectedProfile = 'interview';
         this.onSendText = () => {};
-        this.flashCount = 0;
-        this.flashLiteCount = 0;
-        this.flashLimit = 0;
-        this.flashLiteLimit = 0;
-        this.flashUsage = {};
-        this.flashLiteUsage = {};
+        this.liveTranscript = '';
+        this.providerUsage = [];
+        this._lastRenderedResponse = null;
     }
 
     getProfileNames() {
@@ -362,54 +447,52 @@ export class AssistantView extends LitElement {
             : `Hey, Im listening to your ${profileNames[this.selectedProfile] || 'session'}?`;
     }
 
+    // Render model output as markdown, then SANITIZE before it reaches innerHTML.
+    //
+    // Everything rendered here is untrusted: model output, RAG chunks read from
+    // arbitrary PDFs, transcribed audio, and screenshot analysis of arbitrary
+    // web pages. Markdown permits raw HTML by design, and the renderer has Node
+    // access — so an <img onerror> smuggled through an ingested document (an
+    // indirect prompt-injection payload) would otherwise execute with full user
+    // privileges. DOMPurify is the boundary; do not remove it.
     renderMarkdown(content) {
-        // Check if marked is available
-        if (typeof window !== 'undefined' && window.marked) {
-            try {
-                // Configure marked for better security and formatting
-                window.marked.setOptions({
-                    breaks: true,
-                    gfm: true,
-                    sanitize: false, // We trust the AI responses
-                });
-                let rendered = window.marked.parse(content);
-                rendered = this.wrapWordsInSpans(rendered);
-                return rendered;
-            } catch (error) {
-                console.warn('Error parsing markdown:', error);
-                return content; // Fallback to plain text
-            }
+        const text = String(content ?? '');
+        if (typeof window === 'undefined' || !window.marked) {
+            return this.escapeHtml(text);
         }
-        console.log('Marked not available, using plain text');
-        return content; // Fallback if marked is not available
+        try {
+            const rendered = window.marked.parse(text, { breaks: true, gfm: true });
+            return this.sanitizeHtml(rendered);
+        } catch (error) {
+            console.warn('Error parsing markdown:', error);
+            return this.escapeHtml(text);
+        }
     }
 
-    wrapWordsInSpans(html) {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(html, 'text/html');
-        const tagsToSkip = ['PRE'];
-
-        function wrap(node) {
-            if (node.nodeType === Node.TEXT_NODE && node.textContent.trim() && !tagsToSkip.includes(node.parentNode.tagName)) {
-                const words = node.textContent.split(/(\s+)/);
-                const frag = document.createDocumentFragment();
-                words.forEach(word => {
-                    if (word.trim()) {
-                        const span = document.createElement('span');
-                        span.setAttribute('data-word', '');
-                        span.textContent = word;
-                        frag.appendChild(span);
-                    } else {
-                        frag.appendChild(document.createTextNode(word));
-                    }
-                });
-                node.parentNode.replaceChild(frag, node);
-            } else if (node.nodeType === Node.ELEMENT_NODE && !tagsToSkip.includes(node.tagName)) {
-                Array.from(node.childNodes).forEach(wrap);
-            }
+    sanitizeHtml(html) {
+        if (window.DOMPurify) {
+            return window.DOMPurify.sanitize(html, {
+                // Formatting only — no interactive, embedding, or scripting tags.
+                ALLOWED_TAGS: [
+                    'p', 'br', 'hr', 'strong', 'b', 'em', 'i', 'del', 's', 'code', 'pre',
+                    'blockquote', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+                    'table', 'thead', 'tbody', 'tr', 'th', 'td', 'span', 'a',
+                ],
+                ALLOWED_ATTR: ['class', 'href', 'title'],
+                ALLOWED_URI_REGEXP: /^https?:\/\//i,
+                FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'img', 'svg', 'math'],
+                FORBID_ATTR: ['style', 'srcset', 'formaction', 'xlink:href'],
+            });
         }
-        Array.from(doc.body.childNodes).forEach(wrap);
-        return doc.body.innerHTML;
+        // DOMPurify missing (should never happen) — fail CLOSED, never render raw.
+        console.error('DOMPurify unavailable — rendering as plain text');
+        return this.escapeHtml(html);
+    }
+
+    escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
     }
 
     getResponseCounter() {
@@ -486,10 +569,15 @@ export class AssistantView extends LitElement {
                 this.scrollResponseDown();
             };
 
+            this.handleTranscriptionUpdate = (_, text) => {
+                this.liveTranscript = text || '';
+            };
+
             ipcRenderer.on('navigate-previous-response', this.handlePreviousResponse);
             ipcRenderer.on('navigate-next-response', this.handleNextResponse);
             ipcRenderer.on('scroll-response-up', this.handleScrollUp);
             ipcRenderer.on('scroll-response-down', this.handleScrollDown);
+            ipcRenderer.on('transcription-update', this.handleTranscriptionUpdate);
         }
     }
 
@@ -511,6 +599,23 @@ export class AssistantView extends LitElement {
             if (this.handleScrollDown) {
                 ipcRenderer.removeListener('scroll-response-down', this.handleScrollDown);
             }
+            if (this.handleTranscriptionUpdate) {
+                ipcRenderer.removeListener('transcription-update', this.handleTranscriptionUpdate);
+            }
+        }
+    }
+
+    async handleAnswerNow() {
+        if (window.require) {
+            const { ipcRenderer } = window.require('electron');
+            await ipcRenderer.invoke('request-answer');
+        }
+    }
+
+    async handleClearTranscript() {
+        if (window.require) {
+            const { ipcRenderer } = window.require('electron');
+            await ipcRenderer.invoke('clear-transcript');
         }
     }
 
@@ -531,35 +636,21 @@ export class AssistantView extends LitElement {
     }
 
     async loadLimits() {
-        // Prefer the richer usage summary (rpm/tpm/rpd); fall back to the daily
-        // counts for older builds.
-        if (window.jarvis?.storage?.getUsage) {
-            const usage = await window.jarvis.storage.getUsage();
-            if (usage) {
-                this.flashUsage = usage.flash || {};
-                this.flashLiteUsage = usage.flashLite || {};
-                this.flashCount = this.flashUsage.rpd || 0;
-                this.flashLiteCount = this.flashLiteUsage.rpd || 0;
-                this.flashLimit = this.flashUsage.limits?.rpd || 0;
-                this.flashLiteLimit = this.flashLiteUsage.limits?.rpd || 0;
-                return;
-            }
-        }
-        if (window.jarvis?.storage?.getTodayLimits) {
-            const limits = await window.jarvis.storage.getTodayLimits();
-            this.flashCount = limits.flash?.count || 0;
-            this.flashLiteCount = limits.flashLite?.count || 0;
-            this.flashLimit = limits.flash?.limit || 0;
-            this.flashLiteLimit = limits.flashLite?.limit || 0;
-        }
+        const usage = await window.jarvis?.storage?.getUsage?.();
+        if (!usage) return;
+        // Only legs whose quota we actually know about — an unconfigured
+        // provider still reports its caps, which is fine (it just shows 0 used).
+        this.providerUsage = (usage.providers || []).filter(p => p.usage?.limits?.rpd);
     }
 
+    // Remaining answers across the whole chain, so the counter reflects what
+    // the app can actually still do rather than Gemini alone.
     getTotalUsed() {
-        return this.flashCount + this.flashLiteCount;
+        return this.providerUsage.reduce((sum, p) => sum + (p.usage.rpd || 0), 0);
     }
 
     getTotalAvailable() {
-        return 40; // 20 flash + 20 flash-lite
+        return this.providerUsage.reduce((sum, p) => sum + (p.usage.limits?.rpd || 0), 0);
     }
 
     async handleScreenAnswer() {
@@ -588,32 +679,65 @@ export class AssistantView extends LitElement {
         super.updated(changedProperties);
         if (changedProperties.has('responses') || changedProperties.has('currentResponseIndex')) {
             this.updateResponseContent();
+            // Quota moved because an answer was just generated — refresh the
+            // counter (it used to update only on mount and manual screenshots,
+            // so auto-triggered answers never showed up).
+            clearTimeout(this._limitsRefreshTimer);
+            this._limitsRefreshTimer = setTimeout(() => this.loadLimits(), 1500);
+        }
+        if (changedProperties.has('liveTranscript')) {
+            // Keep the newest words visible as the transcript grows.
+            const el = this.shadowRoot.querySelector('.transcript-text');
+            if (el) el.scrollTop = el.scrollHeight;
         }
     }
 
+    // Re-render the response into the container. Called per streamed chunk, so
+    // it skips work when the text hasn't changed and preserves the user's
+    // scroll position unless they were already pinned to the bottom.
     updateResponseContent() {
-        console.log('updateResponseContent called');
         const container = this.shadowRoot.querySelector('#responseContainer');
-        if (container) {
-            const currentResponse = this.getCurrentResponse();
-            console.log('Current response:', currentResponse);
-            const renderedResponse = this.renderMarkdown(currentResponse);
-            console.log('Rendered response:', renderedResponse);
-            container.innerHTML = renderedResponse;
-            // Show all words immediately (no animation)
-            if (this.shouldAnimateResponse) {
-                this.dispatchEvent(new CustomEvent('response-animation-complete', { bubbles: true, composed: true }));
-            }
-        } else {
-            console.log('Response container not found');
+        if (!container) return;
+
+        const currentResponse = this.getCurrentResponse();
+        if (currentResponse === this._lastRenderedResponse) return;
+        this._lastRenderedResponse = currentResponse;
+
+        const wasPinnedToBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 40;
+        container.innerHTML = this.renderMarkdown(currentResponse);
+        if (wasPinnedToBottom) container.scrollTop = container.scrollHeight;
+
+        if (this.shouldAnimateResponse) {
+            this.dispatchEvent(new CustomEvent('response-animation-complete', { bubbles: true, composed: true }));
         }
     }
 
     render() {
         const responseCounter = this.getResponseCounter();
 
+        const hasTranscript = !!(this.liveTranscript && this.liveTranscript.trim());
+
         return html`
             <div class="response-container" id="responseContainer"></div>
+
+            <div class="transcript-bar">
+                <div class="transcript-dot ${hasTranscript ? '' : 'idle'}"></div>
+                <div class="transcript-text ${hasTranscript ? '' : 'placeholder'}">
+                    ${hasTranscript ? this.liveTranscript : 'Interviewer speech will appear here as it’s heard…'}
+                </div>
+                ${hasTranscript
+                    ? html`
+                          <button class="transcript-clear-btn" title="Discard captured question" @click=${this.handleClearTranscript}>
+                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                  <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+                              </svg>
+                          </button>
+                      `
+                    : ''}
+                <button class="transcript-answer-btn" ?disabled=${!hasTranscript} @click=${this.handleAnswerNow}>
+                    Answer now <span class="hint">Space×2</span>
+                </button>
+            </div>
 
             <div class="text-input-container">
                 <button class="nav-button" @click=${this.navigateToPreviousResponse} ?disabled=${this.currentResponseIndex <= 0}>
@@ -634,19 +758,18 @@ export class AssistantView extends LitElement {
 
                 <div class="screen-answer-btn-wrapper">
                     <div class="tooltip">
-                        <div class="tooltip-row">
-                            <span class="tooltip-label">Flash</span>
-                            <span class="tooltip-value">
-                                ${this.flashCount}/${this.flashLimit} today · ${this.flashUsage?.rpm || 0}/${this.flashUsage?.limits?.rpm ?? '–'} /min
-                            </span>
-                        </div>
-                        <div class="tooltip-row">
-                            <span class="tooltip-label">Flash Lite</span>
-                            <span class="tooltip-value">
-                                ${this.flashLiteCount}/${this.flashLiteLimit} today · ${this.flashLiteUsage?.rpm || 0}/${this.flashLiteUsage?.limits?.rpm ?? '–'} /min
-                            </span>
-                        </div>
-                        <div class="tooltip-note">Daily resets at midnight UTC · per-minute is a rolling window</div>
+                        ${this.providerUsage.map(
+                            p => html`
+                                <div class="tooltip-row">
+                                    <span class="tooltip-label">${p.label}${p.usage.exhausted ? ' ⏳' : ''}</span>
+                                    <span class="tooltip-value">
+                                        ${p.usage.rpd || 0}/${p.usage.limits?.rpd ?? '–'} today ·
+                                        ${p.usage.rpm || 0}/${p.usage.limits?.rpm ?? '–'} /min
+                                    </span>
+                                </div>
+                            `
+                        )}
+                        <div class="tooltip-note">Answer chain, in fallback order · ⏳ = backing off</div>
                     </div>
                     <button class="screen-answer-btn" @click=${this.handleScreenAnswer}>
                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">

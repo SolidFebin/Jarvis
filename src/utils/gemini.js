@@ -24,14 +24,12 @@ module.exports = {
     initializeNewSession: conversation.initializeNewSession,
     saveConversationTurn: conversation.saveConversationTurn,
     getCurrentSessionData: conversation.getCurrentSessionData,
-    formatSpeakerResults: conversation.formatSpeakerResults,
 
     // macOS audio capture
     killExistingSystemAudioDump: macAudioCapture.killExistingSystemAudioDump,
     startMacOSAudioCapture: macAudioCapture.startMacOSAudioCapture,
     convertStereoToMono: macAudioCapture.convertStereoToMono,
     stopMacOSAudioCapture: macAudioCapture.stopMacOSAudioCapture,
-    sendAudioToGemini: macAudioCapture.sendAudioToGemini,
 
     // Vision
     sendImageToGeminiHttp: visionAnalyzer.sendImageToGeminiHttp,

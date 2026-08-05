@@ -12,7 +12,6 @@ const state = {
     screenAnalysisHistory: [],
     currentProfile: null,
     currentCustomPrompt: null,
-    currentSystemPrompt: '',
     currentFastSystemPrompt: '',
     lastAnsweredQuestion: '',
 
@@ -23,7 +22,6 @@ const state = {
 
     // ----- live session / reconnection -----
     isInitializingSession: false,
-    turnCompleteTimer: null,
     isUserClosing: false,
     sessionParams: null,
     reconnectAttempts: 0,

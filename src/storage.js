@@ -15,6 +15,9 @@ const DEFAULT_CONFIG = {
 const DEFAULT_CREDENTIALS = {
     apiKey: '',
     fallbackApiKey: '',
+    // OpenAI-compatible answer providers (optional; legs are skipped if empty).
+    groqApiKey: '',
+    cerebrasApiKey: '',
 };
 
 const DEFAULT_PREFERENCES = {
@@ -56,8 +59,12 @@ const DEFAULT_LIMITS = {
     exhaustedUntil: {} // model -> timestamp(ms) it's known-exhausted until (daily/per-min 429)
 };
 
-// Get the config directory path based on OS
+// Get the config directory path based on OS.
+// JARVIS_CONFIG_DIR overrides it — used by the test suite so tests never touch
+// the user's real credentials, history, or knowledge corpus.
 function getConfigDir() {
+    if (process.env.JARVIS_CONFIG_DIR) return process.env.JARVIS_CONFIG_DIR;
+
     const platform = os.platform();
     let configDir;
 
@@ -110,17 +117,29 @@ function readJsonFile(filePath, defaultValue) {
     return defaultValue;
 }
 
-// Helper to write JSON file safely
+// Helper to write JSON file safely.
+//
+// Writes to a temp file then renames: rename is atomic on the same filesystem,
+// so a crash mid-write can never leave a truncated file. That matters because
+// readJsonFile() silently falls back to defaults on a parse error — a partial
+// write would otherwise look like "no credentials" / "empty corpus".
 function writeJsonFile(filePath, data) {
+    const tmpPath = `${filePath}.tmp`;
     try {
         const dir = path.dirname(filePath);
         if (!fs.existsSync(dir)) {
             fs.mkdirSync(dir, { recursive: true });
         }
-        fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+        fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+        fs.renameSync(tmpPath, filePath);
         return true;
     } catch (error) {
         console.error(`Error writing ${filePath}:`, error.message);
+        try {
+            if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch (cleanupError) {
+            // Best effort — the stale temp file is harmless.
+        }
         return false;
     }
 }
@@ -196,14 +215,32 @@ function updateConfig(key, value) {
 
 // ============ CREDENTIALS ============
 
+// ---- In-memory caches ----------------------------------------------------
+// This process is the only writer of these files, so caching parsed values is
+// safe as long as every write invalidates. Without this, getPreferences() —
+// which does existsSync + readFileSync + JSON.parse — ran on every 100ms audio
+// chunk and every transcription frame, i.e. dozens of blocking disk reads per
+// second on the main thread during a live session.
+let credentialsCache = null;
+let preferencesCache = null;
+
+function invalidateStorageCaches() {
+    credentialsCache = null;
+    preferencesCache = null;
+}
+
 function getCredentials() {
-    return readJsonFile(getCredentialsPath(), DEFAULT_CREDENTIALS);
+    if (!credentialsCache) {
+        credentialsCache = { ...DEFAULT_CREDENTIALS, ...readJsonFile(getCredentialsPath(), {}) };
+    }
+    return credentialsCache;
 }
 
 function setCredentials(credentials) {
-    const current = getCredentials();
-    const updated = { ...current, ...credentials };
-    return writeJsonFile(getCredentialsPath(), updated);
+    const updated = { ...getCredentials(), ...credentials };
+    const ok = writeJsonFile(getCredentialsPath(), updated);
+    if (ok) credentialsCache = updated;
+    return ok;
 }
 
 function getApiKey() {
@@ -222,6 +259,10 @@ function setFallbackApiKey(fallbackApiKey) {
     return setCredentials({ fallbackApiKey });
 }
 
+function getProviderApiKey(credentialName) {
+    return (getCredentials()[credentialName] || '').trim();
+}
+
 /** Primary first, then fallback (deduped). Used when primary hits quota. */
 function getApiKeysInOrder() {
     const primary = getApiKey().trim();
@@ -235,20 +276,21 @@ function getApiKeysInOrder() {
 // ============ PREFERENCES ============
 
 function getPreferences() {
-    const saved = readJsonFile(getPreferencesPath(), {});
-    return { ...DEFAULT_PREFERENCES, ...saved };
+    if (!preferencesCache) {
+        preferencesCache = { ...DEFAULT_PREFERENCES, ...readJsonFile(getPreferencesPath(), {}) };
+    }
+    return preferencesCache;
 }
 
 function setPreferences(preferences) {
-    const current = getPreferences();
-    const updated = { ...current, ...preferences };
-    return writeJsonFile(getPreferencesPath(), updated);
+    const updated = { ...getPreferences(), ...preferences };
+    const ok = writeJsonFile(getPreferencesPath(), updated);
+    if (ok) preferencesCache = updated;
+    return ok;
 }
 
 function updatePreference(key, value) {
-    const preferences = getPreferences();
-    preferences[key] = value;
-    return writeJsonFile(getPreferencesPath(), preferences);
+    return setPreferences({ [key]: value });
 }
 
 // ============ KEYBINDS ============
@@ -272,16 +314,25 @@ function setKeybinds(keybinds) {
 const ONE_MINUTE_MS = 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
+// Cached for the same reason as preferences: getModelUsage() defaults its
+// `limits` argument to getLimits(), and the answer chain calls it a dozen-plus
+// times per question while deciding which provider leg to use.
+let limitsCache = null;
+
 function getLimits() {
+    if (limitsCache) return limitsCache;
+
     const limits = readJsonFile(getLimitsPath(), DEFAULT_LIMITS);
     // Normalize / migrate older formats (which stored { data: [...] } daily
     // counts). Anything without an events array starts fresh.
     if (!limits || !Array.isArray(limits.events)) {
-        return { version: 3, events: [], learnedCaps: {}, exhaustedUntil: {} };
+        limitsCache = { version: 3, events: [], learnedCaps: {}, exhaustedUntil: {} };
+        return limitsCache;
     }
     if (!limits.learnedCaps) limits.learnedCaps = {};
     if (!limits.exhaustedUntil) limits.exhaustedUntil = {};
-    return limits;
+    limitsCache = limits;
+    return limitsCache;
 }
 
 // Effective per-model caps: config defaults overlaid with anything learned from
@@ -316,6 +367,7 @@ function markTempExhausted(model, untilMs) {
 }
 
 function setLimits(limits) {
+    limitsCache = limits;
     return writeJsonFile(getLimitsPath(), limits);
 }
 
@@ -336,12 +388,6 @@ function recordUsage(model, usage = {}) {
     setLimits(limits);
 
     return getModelUsage(model, now, limits);
-}
-
-// Back-compat alias: older callers increment a request count; now they may also
-// pass token usage so TPM/TPD are accurate.
-function incrementLimitCount(model, usage = {}) {
-    return recordUsage(model, usage);
 }
 
 // Rolling-window usage + remaining quota for a single model.
@@ -379,7 +425,8 @@ function getModelUsage(model, now = Date.now(), limits = getLimits()) {
         backedOff ||
         (caps.rpd != null && rpd >= caps.rpd) ||
         (caps.rpm != null && rpm >= caps.rpm) ||
-        (caps.tpm != null && tpm >= caps.tpm);
+        (caps.tpm != null && tpm >= caps.tpm) ||
+        (caps.tpd != null && tpd >= caps.tpd);
 
     return { model, rpm, tpm, rpd, tpd, limits: caps, remaining, exhausted, exhaustedUntil: until || null };
 }
@@ -397,11 +444,23 @@ function getTodayLimits(now = Date.now()) {
 }
 
 // Full per-model usage for the UI (rpm/tpm/rpd + remaining + caps).
+// Usage for every model in the answer chain, not just Gemini — the UI counter
+// was still reporting a Gemini-only view after the multi-provider cascade
+// landed, so it read "exhausted" while Groq/Cerebras had plenty left.
 function getUsageSummary(now = Date.now()) {
     const limits = getLimits();
+    const forModel = model => getModelUsage(model, now, limits);
     return {
-        flash: getModelUsage(MODELS.flash, now, limits),
-        flashLite: getModelUsage(MODELS.flashLite, now, limits),
+        flash: forModel(MODELS.flash),
+        flashLite: forModel(MODELS.flashLite),
+        providers: [
+            { label: 'Groq 120B', usage: forModel(MODELS.groqPrimary) },
+            { label: 'Cerebras 70B', usage: forModel(MODELS.cerebrasPrimary) },
+            { label: 'Gemini Lite', usage: forModel(MODELS.flashLite) },
+            { label: 'Gemini Flash', usage: forModel(MODELS.flash) },
+            { label: 'Groq 70B', usage: forModel(MODELS.groqLlama70b) },
+            { label: 'Groq 8B', usage: forModel(MODELS.groqLlama8b) },
+        ],
     };
 }
 
@@ -519,9 +578,29 @@ function deleteAllSessions() {
 
 // ============ CLEAR ALL DATA ============
 
+// Wipe every on-disk artifact AND every in-memory cache. Missing the caches
+// meant a "cleared" knowledge corpus was re-persisted from the RAG store's
+// module-level arrays on the next write, and the wiped API key kept being used
+// by the cached HTTP client.
 function clearAllData() {
     resetConfigDir();
+    invalidateStorageCaches();
+    limitsCache = null;
+    for (const reset of onClearCallbacks) {
+        try {
+            reset();
+        } catch (error) {
+            console.error('Error in clear-data callback:', error.message);
+        }
+    }
     return true;
+}
+
+// Modules holding their own caches register here so a wipe reaches them
+// without storage.js needing to import them (which would be circular).
+const onClearCallbacks = [];
+function registerClearHandler(fn) {
+    if (typeof fn === 'function') onClearCallbacks.push(fn);
 }
 
 module.exports = {
@@ -542,6 +621,7 @@ module.exports = {
     getFallbackApiKey,
     setFallbackApiKey,
     getApiKeysInOrder,
+    getProviderApiKey,
 
     // Preferences
     getPreferences,
@@ -559,7 +639,6 @@ module.exports = {
     getModelUsage,
     getUsageSummary,
     getTodayLimits,
-    incrementLimitCount,
     markDailyExhausted,
     markTempExhausted,
     getAvailableModel,
@@ -572,5 +651,7 @@ module.exports = {
     deleteAllSessions,
 
     // Clear all
-    clearAllData
+    clearAllData,
+    registerClearHandler,
+    invalidateStorageCaches
 };

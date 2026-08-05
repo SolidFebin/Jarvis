@@ -19,6 +19,18 @@ function detectType(ext) {
     return null;
 }
 
+// PDF extraction interleaves page furniture ("-- 3 of 26 --", bare page numbers,
+// form feeds) with real prose. Left in, it pollutes BM25 term statistics and
+// wastes context budget once a chunk is retrieved.
+function stripPageFurniture(text) {
+    return String(text || '')
+        .replace(/\f/g, '\n')
+        .replace(/^[ \t]*-{1,3}\s*\d+\s+of\s+\d+\s*-{1,3}[ \t]*$/gim, '')
+        .replace(/^[ \t]*Page\s+\d+(\s+of\s+\d+)?[ \t]*$/gim, '')
+        .replace(/^[ \t]*\d{1,4}[ \t]*$/gm, '')
+        .replace(/\n{3,}/g, '\n\n');
+}
+
 async function parseFile(filePath) {
     const ext = path.extname(filePath).toLowerCase();
 
@@ -32,7 +44,7 @@ async function parseFile(filePath) {
         const buf = fs.readFileSync(filePath);
         const parser = new PDFParse({ data: buf });
         const result = await parser.getText();
-        return (result && result.text) || '';
+        return stripPageFurniture((result && result.text) || '');
     }
 
     return fs.readFileSync(filePath, 'utf8');
@@ -104,4 +116,4 @@ function ingestText(name, text) {
     return { success: true, name: source.name, source };
 }
 
-module.exports = { ingestPath, ingestPaths, ingestText, parseFile };
+module.exports = { ingestPath, ingestPaths, ingestText, parseFile, stripPageFurniture };

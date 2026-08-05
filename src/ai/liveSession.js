@@ -7,8 +7,10 @@ const { state } = require('./state');
 const { sendToRenderer } = require('./bridge');
 const { formatSpeakerResults, initializeNewSession } = require('./conversation');
 const { armFallbackTimer } = require('./answerGenerator');
+const { clearPendingAudio } = require('./transcription');
+const { cleanTranscript } = require('./transcriptCleaner');
 const localTranscriber = require('./localTranscriber');
-const { getSystemPrompt, getFastSystemPrompt } = require('../utils/prompts');
+const { getFastSystemPrompt } = require('../utils/prompts');
 const { getPreferences } = require('../storage');
 const { MODELS, TIMING } = require('../config/models');
 
@@ -50,6 +52,9 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
     if (!isReconnect) {
         state.sessionParams = { apiKey, customPrompt, profile, language };
         state.reconnectAttempts = 0;
+        // Fresh user-initiated session: drop any audio queued during a previous
+        // call so it can't flush into this one.
+        clearPendingAudio();
     }
 
     const client = new GoogleGenAI({
@@ -67,13 +72,14 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
     const enabledTools = getEnabledTools();
     const googleSearchEnabled = enabledTools.some(tool => tool.googleSearch);
 
-    const systemPrompt = getSystemPrompt(profile, customPrompt, googleSearchEnabled);
-    state.currentSystemPrompt = systemPrompt;
+    // Only the fast prompt is ever sent: this Live session is a transcriber
+    // (its own instruction is set below) and answers come from answerGenerator.
+    // The old full `getSystemPrompt()` build was stored, logged in full — resume
+    // and all — and never used. Don't reintroduce it, and don't log prompts:
+    // they embed the user's personal data.
     state.currentFastSystemPrompt = getFastSystemPrompt(profile, customPrompt, googleSearchEnabled);
     state.lastAnsweredQuestion = '';
-    console.log('--- SYSTEM PROMPT START ---');
-    console.log(systemPrompt);
-    console.log('--- SYSTEM PROMPT END ---');
+    console.log(`Session prompt ready (${state.currentFastSystemPrompt.length} chars, search=${googleSearchEnabled})`);
 
     // Initialize new conversation session only on first connect
     if (!isReconnect) {
@@ -97,6 +103,12 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
             },
         };
     }
+
+    // The server sends GoAway shortly before force-closing a live connection
+    // (happens ~every 10 min). Close proactively so the normal reconnect path
+    // spins up a fresh session; the audio buffer in transcription.js and the
+    // preserved transcript bridge the gap, so nothing said is lost.
+    let goAwayHandled = false;
 
     try {
         const session = await client.live.connect({
@@ -123,12 +135,25 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                     // normally fire the answer first (see answerGenerator).
                     if (message.serverContent?.inputTranscription?.results) {
                         state.currentTranscription += formatSpeakerResults(message.serverContent.inputTranscription.results);
+                        sendToRenderer('transcription-update', cleanTranscript(state.currentTranscription, { engine: 'cloud', final: false }));
                         armFallbackTimer();
                     } else if (message.serverContent?.inputTranscription?.text) {
                         const text = message.serverContent.inputTranscription.text;
                         if (text.trim() !== '') {
                             state.currentTranscription += text;
+                            sendToRenderer('transcription-update', cleanTranscript(state.currentTranscription, { engine: 'cloud', final: false }));
                             armFallbackTimer();
+                        }
+                    }
+
+                    if (message.goAway && !goAwayHandled) {
+                        goAwayHandled = true;
+                        console.log(`Live session GoAway (timeLeft: ${message.goAway.timeLeft || '?'}) — rotating session now`);
+                        // Triggers onclose → attemptReconnect (isUserClosing is false).
+                        try {
+                            global.geminiSessionRef?.current?.close();
+                        } catch (e) {
+                            console.error('Error closing session after GoAway:', e.message);
                         }
                     }
 
@@ -202,10 +227,11 @@ async function attemptReconnect() {
     state.reconnectAttempts++;
     console.log(`Reconnection attempt ${state.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}`);
 
-    // Clear stale buffers
+    // Clear stale generation buffers — but PRESERVE state.currentTranscription:
+    // server-side session rotations happen mid-question in long discussions,
+    // and wiping the accumulated transcript here was destroying the first half
+    // of the question. The new session simply keeps appending to it.
     state.messageBuffer = '';
-    state.currentTranscription = '';
-    state.lastAnsweredQuestion = '';
     if (state.answerSilenceTimer) {
         clearTimeout(state.answerSilenceTimer);
         state.answerSilenceTimer = null;
@@ -231,7 +257,11 @@ async function attemptReconnect() {
             // Conversation context is carried by conversationHistory and
             // included in each HTTP answer request — no Live-session restore.
 
-            // Don't reset reconnectAttempts here - let it reset on next fresh session
+            // Reset the attempt counter: it must count attempts PER OUTAGE, not
+            // per session lifetime. Google rotates live connections ~every 10
+            // minutes, so a long interview reconnects many times — with a
+            // lifetime cap of 3 the session went permanently dead ~30min in.
+            state.reconnectAttempts = 0;
             sendToRenderer('update-status', 'Reconnected! Listening...');
             console.log('Session reconnected successfully');
             return true;

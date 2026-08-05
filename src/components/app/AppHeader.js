@@ -163,7 +163,10 @@ export class AppHeader extends LitElement {
     async _checkForUpdates() {
         try {
             const currentVersion = await jarvis.getVersion();
-            const response = await fetch('https://raw.githubusercontent.com/sohzm/jarvis/refs/heads/master/package.json');
+            // Must point at THIS fork: comparing against the upstream repo's
+            // version made the update banner both wrong and un-actionable
+            // (it linked here while checking there).
+            const response = await fetch('https://raw.githubusercontent.com/SolidFebin/Jarvis/refs/heads/main/package.json');
             if (!response.ok) return;
 
             const remotePackage = await response.json();

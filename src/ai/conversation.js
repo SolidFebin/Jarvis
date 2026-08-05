@@ -16,18 +16,6 @@ function formatSpeakerResults(results) {
     return text;
 }
 
-// Build context message for session restoration.
-function buildContextMessage() {
-    const lastTurns = state.conversationHistory.slice(-20);
-    const validTurns = lastTurns.filter(turn => turn.transcription?.trim() && turn.ai_response?.trim());
-
-    if (validTurns.length === 0) return null;
-
-    const contextLines = validTurns.map(turn => `[Interviewer]: ${turn.transcription.trim()}\n[Your answer]: ${turn.ai_response.trim()}`);
-
-    return `Session reconnected. Here's the conversation so far:\n\n${contextLines.join('\n\n')}\n\nContinue from here.`;
-}
-
 function initializeNewSession(profile = null, customPrompt = null) {
     state.currentSessionId = Date.now().toString();
     state.currentTranscription = '';
@@ -112,7 +100,6 @@ function buildRecentConversationContext() {
 
 module.exports = {
     formatSpeakerResults,
-    buildContextMessage,
     initializeNewSession,
     saveConversationTurn,
     saveScreenAnalysis,

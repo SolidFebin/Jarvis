@@ -1,13 +1,14 @@
 const { BrowserWindow, globalShortcut, ipcMain, screen } = require('electron');
 const path = require('node:path');
-const fs = require('node:fs');
-const os = require('os');
 const storage = require('../storage');
 const { requestAnswer } = require('../ai/answerGenerator');
+const { getDefaultKeybinds, normalizeKeybinds } = require('../config/keybinds');
 
 let mouseEventsIgnored = false;
 let windowResizing = false;
 let resizeAnimation = null;
+let pendingResizeResolve = null;
+let windowIpcHandlersRegistered = false;
 const RESIZE_ANIMATION_DURATION = 500; // milliseconds
 
 function createWindow(sendToRenderer, geminiSessionRef) {
@@ -80,20 +81,23 @@ function createWindow(sendToRenderer, geminiSessionRef) {
 
     mainWindow.loadFile(path.join(__dirname, '../index.html'));
 
-    // After window is created, initialize keybinds
+    // Register global shortcuts once the window can receive them. normalize
+    // fills in any action missing from the saved file (see config/keybinds.js).
     mainWindow.webContents.once('dom-ready', () => {
-        setTimeout(() => {
-            const defaultKeybinds = getDefaultKeybinds();
-            let keybinds = defaultKeybinds;
+        const savedKeybinds = storage.getKeybinds();
+        const keybinds = normalizeKeybinds(savedKeybinds);
 
-            // Load keybinds from storage
-            const savedKeybinds = storage.getKeybinds();
-            if (savedKeybinds) {
-                keybinds = { ...defaultKeybinds, ...savedKeybinds };
-            }
+        // Migration: the old macOS default (Cmd+Space) is owned by Spotlight,
+        // so the answer-now hotkey silently never fired. Upgrade it.
+        if (process.platform === 'darwin' && keybinds.answerNow === 'Cmd+Space') {
+            keybinds.answerNow = getDefaultKeybinds(true).answerNow;
+        }
+        // Persist repairs so the settings UI and disk agree with what's live.
+        if (JSON.stringify(savedKeybinds) !== JSON.stringify(keybinds)) {
+            storage.setKeybinds(keybinds);
+        }
 
-            updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessionRef);
-        }, 150);
+        updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessionRef);
     });
 
     setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef);
@@ -101,26 +105,10 @@ function createWindow(sendToRenderer, geminiSessionRef) {
     return mainWindow;
 }
 
-function getDefaultKeybinds() {
-    const isMac = process.platform === 'darwin';
-    return {
-        moveUp: isMac ? 'Alt+Up' : 'Ctrl+Up',
-        moveDown: isMac ? 'Alt+Down' : 'Ctrl+Down',
-        moveLeft: isMac ? 'Alt+Left' : 'Ctrl+Left',
-        moveRight: isMac ? 'Alt+Right' : 'Ctrl+Right',
-        toggleVisibility: isMac ? 'Cmd+\\' : 'Ctrl+\\',
-        toggleClickThrough: isMac ? 'Cmd+M' : 'Ctrl+M',
-        nextStep: isMac ? 'Cmd+Enter' : 'Ctrl+Enter',
-        answerNow: isMac ? 'Cmd+Space' : 'Ctrl+Space',
-        previousResponse: isMac ? 'Cmd+[' : 'Ctrl+[',
-        nextResponse: isMac ? 'Cmd+]' : 'Ctrl+]',
-        scrollUp: isMac ? 'Cmd+Shift+Up' : 'Ctrl+Shift+Up',
-        scrollDown: isMac ? 'Cmd+Shift+Down' : 'Ctrl+Shift+Down',
-        emergencyErase: isMac ? 'Cmd+Shift+E' : 'Ctrl+Shift+E',
-    };
-}
-
-function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessionRef) {
+function updateGlobalShortcuts(rawKeybinds, mainWindow, sendToRenderer, geminiSessionRef) {
+    // Always normalize: a partial table from an older build (or a hand-edited
+    // file) must not silently drop actions like emergencyErase.
+    const keybinds = normalizeKeybinds(rawKeybinds);
     console.log('Updating global shortcuts with:', keybinds);
 
     // Unregister all existing shortcuts
@@ -154,204 +142,142 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
         },
     };
 
-    // Register each movement shortcut
-    Object.keys(movementActions).forEach(action => {
-        const keybind = keybinds[action];
-        if (keybind) {
-            try {
-                globalShortcut.register(keybind, movementActions[action]);
-                console.log(`Registered ${action}: ${keybind}`);
-            } catch (error) {
-                console.error(`Failed to register ${action} (${keybind}):`, error);
+    // Register one accelerator. Every handler is guarded: globalShortcut
+    // registrations outlive the window, so without this an Alt+Arrow press
+    // after the window closes throws "Object has been destroyed" in main.
+    const alive = () => mainWindow && !mainWindow.isDestroyed();
+    const register = (action, handler) => {
+        const accelerator = keybinds[action];
+        if (!accelerator) return;
+        try {
+            const ok = globalShortcut.register(accelerator, () => {
+                if (!alive()) return;
+                try {
+                    handler();
+                } catch (error) {
+                    console.error(`Error in ${action} shortcut:`, error);
+                }
+            });
+            if (ok) {
+                console.log(`Registered ${action}: ${accelerator}`);
+            } else {
+                console.warn(`${action} hotkey ${accelerator} is taken by another app — rebind it in settings`);
             }
+        } catch (error) {
+            console.error(`Failed to register ${action} (${accelerator}):`, error);
+        }
+    };
+
+    Object.keys(movementActions).forEach(action => register(action, movementActions[action]));
+
+    register('toggleVisibility', () => {
+        if (mainWindow.isVisible()) {
+            mainWindow.hide();
+        } else {
+            mainWindow.showInactive();
         }
     });
 
-    // Register toggle visibility shortcut
-    if (keybinds.toggleVisibility) {
-        try {
-            globalShortcut.register(keybinds.toggleVisibility, () => {
-                if (mainWindow.isVisible()) {
-                    mainWindow.hide();
-                } else {
-                    mainWindow.showInactive();
-                }
-            });
-            console.log(`Registered toggleVisibility: ${keybinds.toggleVisibility}`);
-        } catch (error) {
-            console.error(`Failed to register toggleVisibility (${keybinds.toggleVisibility}):`, error);
+    register('toggleClickThrough', () => {
+        mouseEventsIgnored = !mouseEventsIgnored;
+        mainWindow.setIgnoreMouseEvents(mouseEventsIgnored, { forward: true });
+        console.log(mouseEventsIgnored ? 'Mouse events ignored' : 'Mouse events enabled');
+        mainWindow.webContents.send('click-through-toggled', mouseEventsIgnored);
+    });
+
+    // Either starts the session or takes a screenshot, depending on the view.
+    register('nextStep', () => {
+        const shortcutKey = process.platform === 'darwin' ? 'cmd+enter' : 'ctrl+enter';
+        mainWindow.webContents.send('trigger-shortcut', shortcutKey);
+    });
+
+    // Force-generate an answer from the current interviewer transcript
+    // (Stall-and-Fetch manual override). Double-tapping Space with the Jarvis
+    // window focused does the same thing (see JarvisApp) — a plain global Space
+    // hook would swallow every Space press system-wide, so it can only be in-app.
+    register('answerNow', () => requestAnswer('manual'));
+
+    register('previousResponse', () => sendToRenderer('navigate-previous-response'));
+    register('nextResponse', () => sendToRenderer('navigate-next-response'));
+    register('scrollUp', () => sendToRenderer('scroll-response-up'));
+    register('scrollDown', () => sendToRenderer('scroll-response-down'));
+
+    register('emergencyErase', () => {
+        console.log('Emergency Erase triggered!');
+        mainWindow.hide();
+
+        if (geminiSessionRef.current) {
+            try {
+                geminiSessionRef.current.close();
+            } catch (error) {
+                console.error('Error closing session during erase:', error.message);
+            }
+            geminiSessionRef.current = null;
         }
-    }
 
-    // Register toggle click-through shortcut
-    if (keybinds.toggleClickThrough) {
+        // Wipe synchronously HERE rather than waiting on a renderer round-trip:
+        // the previous version raced an async IPC wipe against a 300ms quit
+        // timer, so a large history could survive the "erase".
         try {
-            globalShortcut.register(keybinds.toggleClickThrough, () => {
-                mouseEventsIgnored = !mouseEventsIgnored;
-                if (mouseEventsIgnored) {
-                    mainWindow.setIgnoreMouseEvents(true, { forward: true });
-                    console.log('Mouse events ignored');
-                } else {
-                    mainWindow.setIgnoreMouseEvents(false);
-                    console.log('Mouse events enabled');
-                }
-                mainWindow.webContents.send('click-through-toggled', mouseEventsIgnored);
-            });
-            console.log(`Registered toggleClickThrough: ${keybinds.toggleClickThrough}`);
+            storage.clearAllData();
+            console.log('Emergency erase: local data wiped');
         } catch (error) {
-            console.error(`Failed to register toggleClickThrough (${keybinds.toggleClickThrough}):`, error);
+            console.error('Emergency erase failed:', error.message);
         }
-    }
 
-    // Register next step shortcut (either starts session or takes screenshot based on view)
-    if (keybinds.nextStep) {
-        try {
-            globalShortcut.register(keybinds.nextStep, async () => {
-                console.log('Next step shortcut triggered');
-                try {
-                    // Determine the shortcut key format
-                    const isMac = process.platform === 'darwin';
-                    const shortcutKey = isMac ? 'cmd+enter' : 'ctrl+enter';
-
-                    // Use the new handleShortcut function
-                    mainWindow.webContents.executeJavaScript(`
-                        jarvis.handleShortcut('${shortcutKey}');
-                    `);
-                } catch (error) {
-                    console.error('Error handling next step shortcut:', error);
-                }
-            });
-            console.log(`Registered nextStep: ${keybinds.nextStep}`);
-        } catch (error) {
-            console.error(`Failed to register nextStep (${keybinds.nextStep}):`, error);
-        }
-    }
-
-    // Register manual "answer now" shortcut — force-generate an answer from the
-    // current interviewer transcript (Stall-and-Fetch manual override).
-    // NOTE: on macOS, Cmd+Space is Spotlight by default; if it doesn't fire,
-    // free it in System Settings or rebind here.
-    if (keybinds.answerNow) {
-        try {
-            globalShortcut.register(keybinds.answerNow, () => {
-                console.log('Answer-now shortcut triggered');
-                requestAnswer('manual');
-            });
-            console.log(`Registered answerNow: ${keybinds.answerNow}`);
-        } catch (error) {
-            console.error(`Failed to register answerNow (${keybinds.answerNow}):`, error);
-        }
-    }
-
-    // Register previous response shortcut
-    if (keybinds.previousResponse) {
-        try {
-            globalShortcut.register(keybinds.previousResponse, () => {
-                console.log('Previous response shortcut triggered');
-                sendToRenderer('navigate-previous-response');
-            });
-            console.log(`Registered previousResponse: ${keybinds.previousResponse}`);
-        } catch (error) {
-            console.error(`Failed to register previousResponse (${keybinds.previousResponse}):`, error);
-        }
-    }
-
-    // Register next response shortcut
-    if (keybinds.nextResponse) {
-        try {
-            globalShortcut.register(keybinds.nextResponse, () => {
-                console.log('Next response shortcut triggered');
-                sendToRenderer('navigate-next-response');
-            });
-            console.log(`Registered nextResponse: ${keybinds.nextResponse}`);
-        } catch (error) {
-            console.error(`Failed to register nextResponse (${keybinds.nextResponse}):`, error);
-        }
-    }
-
-    // Register scroll up shortcut
-    if (keybinds.scrollUp) {
-        try {
-            globalShortcut.register(keybinds.scrollUp, () => {
-                console.log('Scroll up shortcut triggered');
-                sendToRenderer('scroll-response-up');
-            });
-            console.log(`Registered scrollUp: ${keybinds.scrollUp}`);
-        } catch (error) {
-            console.error(`Failed to register scrollUp (${keybinds.scrollUp}):`, error);
-        }
-    }
-
-    // Register scroll down shortcut
-    if (keybinds.scrollDown) {
-        try {
-            globalShortcut.register(keybinds.scrollDown, () => {
-                console.log('Scroll down shortcut triggered');
-                sendToRenderer('scroll-response-down');
-            });
-            console.log(`Registered scrollDown: ${keybinds.scrollDown}`);
-        } catch (error) {
-            console.error(`Failed to register scrollDown (${keybinds.scrollDown}):`, error);
-        }
-    }
-
-    // Register emergency erase shortcut
-    if (keybinds.emergencyErase) {
-        try {
-            globalShortcut.register(keybinds.emergencyErase, () => {
-                console.log('Emergency Erase triggered!');
-                if (mainWindow && !mainWindow.isDestroyed()) {
-                    mainWindow.hide();
-
-                    if (geminiSessionRef.current) {
-                        geminiSessionRef.current.close();
-                        geminiSessionRef.current = null;
-                    }
-
-                    sendToRenderer('clear-sensitive-data');
-
-                    setTimeout(() => {
-                        const { app } = require('electron');
-                        app.quit();
-                    }, 300);
-                }
-            });
-            console.log(`Registered emergencyErase: ${keybinds.emergencyErase}`);
-        } catch (error) {
-            console.error(`Failed to register emergencyErase (${keybinds.emergencyErase}):`, error);
-        }
-    }
+        sendToRenderer('clear-sensitive-data');
+        const { app } = require('electron');
+        app.quit();
+    });
 }
 
+// NOTE: on macOS, closing the window doesn't quit the app — clicking the dock
+// icon fires 'activate' and rebuilds the window. Re-running ipcMain.handle()
+// for an already-registered channel THROWS, which used to leave the rebuilt
+// window with no working size/visibility handlers. Register once per process
+// and keep the handlers pointed at the current window.
+let currentWindowRef = null;
+
 function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
+    currentWindowRef = mainWindow;
+    if (windowIpcHandlersRegistered) return;
+    windowIpcHandlersRegistered = true;
+
+    // Handlers resolve the window lazily so they keep working after a macOS
+    // dock-icon reactivate replaces it.
+    const win = () => (currentWindowRef && !currentWindowRef.isDestroyed() ? currentWindowRef : null);
+
     ipcMain.on('view-changed', (event, view) => {
-        if (view !== 'assistant' && !mainWindow.isDestroyed()) {
-            mainWindow.setIgnoreMouseEvents(false);
+        if (view !== 'assistant' && win()) {
+            win().setIgnoreMouseEvents(false);
         }
     });
 
     ipcMain.handle('window-minimize', () => {
-        if (!mainWindow.isDestroyed()) {
-            mainWindow.minimize();
-        }
+        if (win()) win().minimize();
     });
 
     ipcMain.on('update-keybinds', (event, newKeybinds) => {
-        if (!mainWindow.isDestroyed()) {
-            updateGlobalShortcuts(newKeybinds, mainWindow, sendToRenderer, geminiSessionRef);
-        }
+        if (!win()) return;
+        // Persist first so disk, UI, and the live registration agree — the
+        // renderer sends a full table, but normalize() backfills anything
+        // missing (see config/keybinds.js).
+        const normalized = normalizeKeybinds(newKeybinds);
+        storage.setKeybinds(normalized);
+        updateGlobalShortcuts(normalized, win(), sendToRenderer, geminiSessionRef);
     });
 
     ipcMain.handle('toggle-window-visibility', async event => {
         try {
-            if (mainWindow.isDestroyed()) {
+            const w = win();
+            if (!w) {
                 return { success: false, error: 'Window has been destroyed' };
             }
 
-            if (mainWindow.isVisible()) {
-                mainWindow.hide();
+            if (w.isVisible()) {
+                w.hide();
             } else {
-                mainWindow.showInactive();
+                w.showInactive();
             }
             return { success: true };
         } catch (error) {
@@ -369,17 +295,26 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
                 return;
             }
 
-            // Clear any existing animation
+            // Cancel any in-flight animation AND settle its promise. Previously
+            // the interval was cleared without resolving, so the superseded
+            // `update-sizes` invoke never returned and the renderer awaited it
+            // forever — one dangling promise per rapid view switch.
             if (resizeAnimation) {
                 clearInterval(resizeAnimation);
                 resizeAnimation = null;
+                if (pendingResizeResolve) {
+                    pendingResizeResolve();
+                    pendingResizeResolve = null;
+                }
             }
+            pendingResizeResolve = resolve;
 
             const [startWidth, startHeight] = mainWindow.getSize();
 
             // If already at target size, no need to animate
             if (startWidth === targetWidth && startHeight === targetHeight) {
                 console.log(`Window already at target size for ${layoutMode} mode`);
+                pendingResizeResolve = null;
                 resolve();
                 return;
             }
@@ -392,6 +327,9 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
             const frameRate = 60; // 60 FPS
             const totalFrames = Math.floor(RESIZE_ANIMATION_DURATION / (1000 / frameRate));
             let currentFrame = 0;
+            // Hoisted: the work area can't change mid-animation, so there's no
+            // reason to query the display on all ~30 frames.
+            const { width: screenWidth } = screen.getPrimaryDisplay().workAreaSize;
 
             const widthDiff = targetWidth - startWidth;
             const heightDiff = targetHeight - startHeight;
@@ -410,16 +348,14 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
                     clearInterval(resizeAnimation);
                     resizeAnimation = null;
                     windowResizing = false;
+                    pendingResizeResolve = null;
+                    resolve();
                     return;
                 }
                 mainWindow.setSize(currentWidth, currentHeight);
 
                 // Re-center the window during animation
-                const primaryDisplay = screen.getPrimaryDisplay();
-                const { width: screenWidth } = primaryDisplay.workAreaSize;
-                const x = Math.floor((screenWidth - currentWidth) / 2);
-                const y = 0;
-                mainWindow.setPosition(x, y);
+                mainWindow.setPosition(Math.floor((screenWidth - currentWidth) / 2), 0);
 
                 if (currentFrame >= totalFrames) {
                     clearInterval(resizeAnimation);
@@ -432,11 +368,11 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
 
                         // Ensure final size is exact
                         mainWindow.setSize(targetWidth, targetHeight);
-                        const finalX = Math.floor((screenWidth - targetWidth) / 2);
-                        mainWindow.setPosition(finalX, 0);
+                        mainWindow.setPosition(Math.floor((screenWidth - targetWidth) / 2), 0);
                     }
 
                     console.log(`Animation complete: ${targetWidth}x${targetHeight}`);
+                    pendingResizeResolve = null;
                     resolve();
                 }
             }, 1000 / frameRate);
@@ -519,7 +455,5 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
 
 module.exports = {
     createWindow,
-    getDefaultKeybinds,
     updateGlobalShortcuts,
-    setupWindowIpcHandlers,
 };

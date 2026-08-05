@@ -3,15 +3,23 @@
 
 const { GoogleGenAI } = require('@google/genai');
 const { sendToRenderer } = require('./bridge');
-const { isQuotaGeminiError } = require('./errors');
+const { isQuotaGeminiError, parseQuotaError } = require('./errors');
 const { saveScreenAnalysis } = require('./conversation');
-const { getAvailableModel, getApiKeysInOrder, recordUsage } = require('../storage');
+const { getAvailableModel, getApiKeysInOrder, recordUsage, markDailyExhausted, markTempExhausted, getModelUsage } = require('../storage');
 
 async function sendImageToGeminiHttp(base64Data, prompt) {
     const model = getAvailableModel();
     const apiKeys = getApiKeysInOrder();
     if (apiKeys.length === 0) {
         return { success: false, error: 'No API key configured' };
+    }
+
+    // Respect what the accountant already learned from the answer path —
+    // this used to keep hammering a model known to be out of quota.
+    if (getModelUsage(model).exhausted) {
+        const msg = 'Daily quota reached for screen analysis — try again after reset';
+        sendToRenderer('update-status', msg);
+        return { success: false, error: msg };
     }
 
     const contents = [
@@ -40,6 +48,9 @@ async function sendImageToGeminiHttp(base64Data, prompt) {
             const response = await ai.models.generateContentStream({
                 model: model,
                 contents: contents,
+                // Match the answer path: no extended thinking, so a coding
+                // screenshot streams its first tokens immediately.
+                config: { thinkingConfig: { thinkingBudget: 0 } },
             });
 
             let fullText = '';
@@ -67,8 +78,16 @@ async function sendImageToGeminiHttp(base64Data, prompt) {
         } catch (error) {
             lastError = error;
             console.error('Error sending image to Gemini HTTP:', error);
-            if (isQuotaGeminiError(error) && keyIndex < apiKeys.length - 1) {
-                continue;
+            if (isQuotaGeminiError(error)) {
+                // Teach the shared accountant so the answer path stops trying
+                // this model too (previously only answers recorded exhaustion).
+                const q = parseQuotaError(error);
+                if (q.isDaily || (!q.isPerMinute && q.quotaValue != null)) {
+                    markDailyExhausted(model, q.quotaValue);
+                } else {
+                    markTempExhausted(model, Date.now() + (q.retryDelayMs || 30000));
+                }
+                if (keyIndex < apiKeys.length - 1) continue;
             }
             return { success: false, error: error.message };
         }

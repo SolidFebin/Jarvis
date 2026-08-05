@@ -134,6 +134,10 @@ export class MainView extends LitElement {
         isInitializing: { type: Boolean },
         onLayoutModeChange: { type: Function },
         showApiKeyError: { type: Boolean },
+        apiKey: { type: String },
+        fallbackApiKey: { type: String },
+        groqApiKey: { type: String },
+        cerebrasApiKey: { type: String },
     };
 
     constructor() {
@@ -146,12 +150,21 @@ export class MainView extends LitElement {
         this.boundKeydownHandler = this.handleKeydown.bind(this);
         this.apiKey = '';
         this.fallbackApiKey = '';
+        this.groqApiKey = '';
+        this.cerebrasApiKey = '';
         this._loadApiKeys();
     }
 
     async _loadApiKeys() {
         this.apiKey = await jarvis.storage.getApiKey();
         this.fallbackApiKey = await jarvis.storage.getFallbackApiKey();
+        try {
+            const creds = await jarvis.storage.getCredentials();
+            this.groqApiKey = creds.groqApiKey || '';
+            this.cerebrasApiKey = creds.cerebrasApiKey || '';
+        } catch (e) {
+            // Older builds without provider keys — fields stay empty.
+        }
         this.requestUpdate();
     }
 
@@ -196,6 +209,16 @@ export class MainView extends LitElement {
     async handleFallbackInput(e) {
         this.fallbackApiKey = e.target.value;
         await jarvis.storage.setFallbackApiKey(e.target.value);
+    }
+
+    async handleGroqInput(e) {
+        this.groqApiKey = e.target.value;
+        await jarvis.storage.setCredentials({ groqApiKey: e.target.value.trim() });
+    }
+
+    async handleCerebrasInput(e) {
+        this.cerebrasApiKey = e.target.value;
+        await jarvis.storage.setCredentials({ cerebrasApiKey: e.target.value.trim() });
     }
 
     handleStartClick() {
@@ -243,13 +266,26 @@ export class MainView extends LitElement {
                         .value=${this.fallbackApiKey}
                         @input=${this.handleFallbackInput}
                     />
+                    <input
+                        type="password"
+                        placeholder="Groq API Key (optional — fastest answers, console.groq.com)"
+                        .value=${this.groqApiKey}
+                        @input=${this.handleGroqInput}
+                    />
+                    <input
+                        type="password"
+                        placeholder="Cerebras API Key (optional — cloud.cerebras.ai)"
+                        .value=${this.cerebrasApiKey}
+                        @input=${this.handleCerebrasInput}
+                    />
                 </div>
                 <button @click=${this.handleStartClick} class="start-button ${this.isInitializing ? 'initializing' : ''}">
                     ${this.getStartButtonText()}
                 </button>
             </div>
             <p class="description">
-                Primary key is used first. If quota is exceeded, the backup key is used automatically.
+                Answers cascade across free providers: Groq → Cerebras → Gemini → Groq Llama. Gemini key is required
+                (it also powers transcription); Groq/Cerebras keys are optional but strongly recommended.
                 <br />
                 dont have an api key?
                 <span @click=${this.handleAPIKeyHelpClick} class="link">get one here</span>

@@ -10,9 +10,20 @@ const { sendToRenderer } = require('./bridge');
 const { sleep, isQuotaGeminiError, isRetryableGeminiError, parseQuotaError } = require('./errors');
 const { buildRecentConversationContext, saveConversationTurn } = require('./conversation');
 const { getFastSystemPrompt } = require('../utils/prompts');
-const { getApiKeysInOrder, recordUsage, getPreferences, getModelUsage, markDailyExhausted, markTempExhausted } = require('../storage');
+const {
+    getApiKeysInOrder,
+    recordUsage,
+    getPreferences,
+    getModelUsage,
+    markDailyExhausted,
+    markTempExhausted,
+    getProviderApiKey,
+    registerClearHandler,
+} = require('../storage');
 const { buildKnowledgeContext } = require('../rag/context');
-const { MODELS, TIMING } = require('../config/models');
+const { cleanTranscript } = require('./transcriptCleaner');
+const { streamOpenAIChat, isQuotaProviderError, isRetryableProviderError } = require('./providers');
+const { MODELS, TIMING, PROVIDERS, ANSWER_CHAIN, LEAN_PROMPT_MAX_CHARS } = require('../config/models');
 
 const SILENCE_FALLBACK_MS = TIMING.silenceFallbackMs;
 
@@ -32,6 +43,9 @@ function resetHttpAiClient() {
     httpAiClient = null;
     httpAiApiKey = null;
 }
+
+// After a data wipe the cached client still holds the deleted API key.
+registerClearHandler(resetHttpAiClient);
 
 // Classify a question so we can route it to the right model. "complex" =
 // coding/system-design/behavioral or simply long; everything else is "simple".
@@ -62,11 +76,6 @@ function routeModels(question) {
     return order;
 }
 
-// Models to try for HTTP answers (kept for callers/back-compat).
-function getHttpAnswerModelCandidates() {
-    return MODELS.answerCandidates;
-}
-
 function clearFallbackTimer() {
     if (state.answerSilenceTimer) {
         clearTimeout(state.answerSilenceTimer);
@@ -81,6 +90,9 @@ function clearFallbackTimer() {
 function armFallbackTimer() {
     clearFallbackTimer();
     const prefs = getPreferences();
+    // Manual trigger mode: NEVER auto-answer. The transcript just accumulates
+    // until the user explicitly asks (hotkey / double-tap Space / UI button).
+    if (prefs.triggerMode === 'manual') return;
     if (prefs.answerFallbackEnabled === false) return; // user disabled the safety net
     state.answerSilenceTimer = setTimeout(() => {
         state.answerSilenceTimer = null;
@@ -90,6 +102,10 @@ function armFallbackTimer() {
 
 // Explicit request to answer now (candidate voice cue or manual hotkey).
 function requestAnswer(reason = 'manual') {
+    // In manual mode only the user's explicit action may fire an answer —
+    // ignore the mic voice-onset cue (it false-triggers on backchannels like
+    // "mm-hmm", coughs, or speaker bleed, answering half a question).
+    if (reason === 'candidate-cue' && getPreferences().triggerMode === 'manual') return;
     triggerAnswerFromTranscript(reason);
 }
 
@@ -98,22 +114,43 @@ function requestAnswer(reason = 'manual') {
 function triggerAnswerFromTranscript(reason = 'fallback') {
     clearFallbackTimer();
 
-    const question = state.currentTranscription.trim();
+    // Clean the raw ASR text (fillers, stutters, corpus-aware respelling)
+    // before it becomes the question — this is also what RAG retrieval sees.
+    const engine = getPreferences().transcriptionMode === 'local' ? 'local' : 'cloud';
+    const question = cleanTranscript(state.currentTranscription, { engine, final: true }).trim();
     if (!question || state.isGeneratingAnswer) return;
     if (question === state.lastAnsweredQuestion) return;
     if (question.length < 12) return;
 
     console.log(`Answering (trigger: ${reason}) — "${question.slice(0, 60)}…"`);
+    const rawTranscript = state.currentTranscription;
     state.lastAnsweredQuestion = question;
     state.currentTranscription = '';
+    sendToRenderer('transcription-update', '');
+
+    // If generation fails on every provider, put the question back so the user
+    // can simply trigger again — previously the transcript was already gone and
+    // the retry silently did nothing.
+    const restoreTranscript = () => {
+        if (!state.currentTranscription) {
+            state.currentTranscription = rawTranscript;
+            state.lastAnsweredQuestion = '';
+            sendToRenderer('transcription-update', cleanTranscript(rawTranscript, { engine, final: false }));
+        }
+    };
 
     sendToRenderer('update-status', 'Thinking...');
     const fastPrompt =
         state.currentFastSystemPrompt || getFastSystemPrompt(state.currentProfile || 'interview', state.currentCustomPrompt || '', true);
-    generateAnswerFromQuestion(question, fastPrompt).catch(err => {
-        console.error('Error generating answer:', err);
-        sendToRenderer('update-status', 'Error generating answer');
-    });
+    generateAnswerFromQuestion(question, fastPrompt)
+        .then(result => {
+            if (result === false) restoreTranscript();
+        })
+        .catch(err => {
+            console.error('Error generating answer:', err);
+            restoreTranscript();
+            sendToRenderer('update-status', 'Error generating answer');
+        });
 }
 
 function quotaExhaustedMessage(untilMs) {
@@ -125,60 +162,128 @@ function quotaExhaustedMessage(untilMs) {
     return 'Free quota reached — wait a bit, or use an API key from a different Google Cloud project.';
 }
 
-// Generate a formatted interview answer via the free-tier HTTP text model.
-async function generateAnswerFromQuestion(question, systemPrompt) {
-    const trimmed = question.trim();
-    if (!trimmed) return;
+// ---------- OpenAI-compatible legs (Groq / Cerebras) ----------
 
-    if (state.isGeneratingAnswer) {
-        console.log('Answer generation already in progress, skipping duplicate turn');
-        return;
+// Lean system prompt for small-TPM providers: the custom prompt (resume/JD/
+// notes, ~8K tokens in full) is trimmed so a request fits Groq's 8K-token
+// minute window. The trimmed tail lives in the RAG store and is retrieved
+// per-question via the knowledge block instead. Gemini keeps the full prompt.
+let leanPromptCache = { source: null, prompt: '' };
+
+function buildLeanSystemPrompt() {
+    const custom = state.currentCustomPrompt || '';
+    // The prompt only changes when the custom context changes (once per
+    // session), so don't rebuild ~6KB of string on every answer.
+    if (leanPromptCache.source === custom) return leanPromptCache.prompt;
+
+    let trimmedCustom = custom;
+    if (custom.length > LEAN_PROMPT_MAX_CHARS) {
+        const cut = custom.lastIndexOf('\n\n', LEAN_PROMPT_MAX_CHARS);
+        trimmedCustom =
+            custom.slice(0, cut > LEAN_PROMPT_MAX_CHARS / 2 ? cut : LEAN_PROMPT_MAX_CHARS) +
+            '\n\n[Additional background trimmed — rely on the "Relevant reference material" block when present.]';
+    }
+    // googleSearchEnabled = false: these providers have no search tool, so the
+    // "ALWAYS use Google search" section is both wasted tokens and an
+    // instruction the model cannot satisfy.
+    const prompt = getFastSystemPrompt(state.currentProfile || 'interview', trimmedCustom, false);
+    leanPromptCache = { source: custom, prompt };
+    return prompt;
+}
+
+// Try one Groq/Cerebras leg of the chain. Returns true when an answer was
+// fully streamed to the renderer.
+async function tryOpenAICompatLeg(leg, systemPrompt, userMessage, question, failures) {
+    const providerCfg = PROVIDERS[leg.provider];
+    const apiKey = getProviderApiKey(providerCfg.keyCredential);
+    if (!apiKey) return false; // leg not configured — skip silently
+
+    const label = `${providerCfg.name} ${leg.model}`;
+    try {
+        if (getModelUsage(leg.model).exhausted) {
+            console.log(`${label} exhausted/backing off — skipping`);
+            return false;
+        }
+    } catch (e) {
+        // Accountant unavailable — just try the call.
     }
 
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            if (attempt > 0) await sleep(600);
+            console.log(`Generating answer via ${label} (attempt ${attempt + 1})...`);
+            sendToRenderer('update-status', 'Thinking...');
+
+            let isFirst = true;
+            const result = await streamOpenAIChat({
+                baseUrl: providerCfg.baseUrl,
+                apiKey,
+                model: leg.model,
+                systemPrompt,
+                userMessage,
+                extraBody: leg.extraBody || {},
+                onDelta: full => {
+                    state.messageBuffer = full;
+                    sendToRenderer(isFirst ? 'new-response' : 'update-response', full);
+                    isFirst = false;
+                },
+            });
+
+            recordUsage(leg.model, result.usage);
+
+            if (result.text.trim() === '') {
+                console.log(`${label} returned empty text — trying next leg`);
+                return false;
+            }
+
+            sendToRenderer('update-response', result.text);
+            saveConversationTurn(question, result.text);
+            console.log(`Answer generated successfully via ${label}`);
+            sendToRenderer('update-status', 'Listening...');
+            return true;
+        } catch (error) {
+            console.error(`Error with ${label} (attempt ${attempt + 1}):`, error.message || error);
+            failures.push({ label, error });
+
+            if (isQuotaProviderError(error)) {
+                // 429/413: honor retry-after (works for minute AND day windows —
+                // Groq/Cerebras use rolling resets, not UTC midnight).
+                const backoff = error.retryAfterMs || 60000;
+                markTempExhausted(leg.model, Date.now() + backoff);
+                console.log(`${label} rate-limited; backing off ${Math.round(backoff / 1000)}s — trying next leg`);
+                return false;
+            }
+            if (!isRetryableProviderError(error)) {
+                console.log(`${label} failed (${error.status || 'error'}) — trying next leg`);
+                return false;
+            }
+            // Transient (5xx / network): retry once, then fall through the chain.
+        }
+    }
+    return false;
+}
+
+// ---------- Gemini leg (existing multi-key flash/flash-lite logic) ----------
+
+async function tryGeminiLeg(trimmed, systemPrompt, userMessage, failures) {
     const apiKeys = getApiKeysInOrder();
-    if (apiKeys.length === 0) {
-        sendToRenderer('update-status', 'Error: No API key configured');
-        return;
-    }
+    if (apiKeys.length === 0) return false;
 
     const modelsToTry = routeModels(trimmed);
 
-    // If every candidate model is already known-exhausted, don't make any call —
-    // this is what stops the 429 storm across questions.
+    // If every Gemini model is already known-exhausted, skip the leg without
+    // making any call — this is what stops the 429 storm across questions.
     if (modelsToTry.every(m => getModelUsage(m).exhausted)) {
-        const until = Math.max(0, ...modelsToTry.map(m => getModelUsage(m).exhaustedUntil || 0));
-        console.log('All candidate models exhausted; skipping API call.');
-        sendToRenderer('update-status', quotaExhaustedMessage(until));
-        return;
+        console.log('Gemini models exhausted — skipping leg.');
+        return false;
     }
 
-    state.isGeneratingAnswer = true;
-    state.messageBuffer = '';
-
-    console.log(`Model route for "${trimmed.slice(0, 40)}…": ${modelsToTry.join(' -> ')}`);
+    console.log(`Gemini route for "${trimmed.slice(0, 40)}…": ${modelsToTry.join(' -> ')}`);
     const maxAttemptsPerModel = TIMING.maxAttemptsPerModel;
     let lastError = null;
+    let succeeded = false;
 
     try {
-        // RAG: when enabled, retrieve relevant reference-corpus chunks for this
-        // question and put them in the USER turn (NOT the system prompt — that
-        // must stay stable so Gemini's implicit cache keeps hitting). Failures
-        // here are non-fatal: we just answer without the extra context.
-        let knowledgeBlock = '';
-        try {
-            const prefs = getPreferences();
-            if (prefs.ragEnabled) {
-                knowledgeBlock = buildKnowledgeContext(trimmed, { topK: prefs.ragTopK });
-            }
-        } catch (e) {
-            console.error('RAG retrieval failed (continuing without it):', e.message);
-        }
-
-        const contextPrefix = buildRecentConversationContext();
-        const userMessage = `${knowledgeBlock}${contextPrefix}Interviewer: "${trimmed}"\n\nAnswer now as the candidate (bullets, first person).`;
-
-        let succeeded = false;
-
         for (let keyIndex = 0; keyIndex < apiKeys.length; keyIndex++) {
             const apiKey = apiKeys[keyIndex];
             const isFallbackKey = keyIndex > 0;
@@ -281,27 +386,106 @@ async function generateAnswerFromQuestion(question, systemPrompt) {
             }
             break;
         }
+    } catch (error) {
+        lastError = error;
+        console.error('Gemini leg error:', error.message || error);
+    }
 
-        if (!succeeded) {
-            // If we ran out because of quota, give the precise message instead of
-            // a generic error.
-            if (isQuotaGeminiError(lastError) || modelsToTry.every(m => getModelUsage(m).exhausted)) {
-                const until = Math.max(0, ...modelsToTry.map(m => getModelUsage(m).exhaustedUntil || 0));
-                sendToRenderer('update-status', quotaExhaustedMessage(until));
-                return;
+    if (!succeeded && lastError) failures.push({ label: 'Gemini', error: lastError });
+    return succeeded;
+}
+
+// ---------- Chain walker ----------
+
+// Every model in the chain, for "when does something free up" reporting.
+function chainModels() {
+    return [MODELS.groqPrimary, MODELS.cerebrasPrimary, ...MODELS.answerCandidates, MODELS.groqLlama70b, MODELS.groqLlama8b];
+}
+
+// Generate a formatted interview answer by walking the free-provider chain:
+// Groq gpt-oss-120b → Cerebras → Gemini (flash-lite/flash, multi-key) →
+// Groq llama-3.3-70b → Groq llama-3.1-8b. Legs without keys are skipped;
+// exhausted legs are skipped without an API call.
+// Resolves true when an answer was produced, false when every leg failed (the
+// caller uses that to restore the question so it isn't lost).
+async function generateAnswerFromQuestion(question, systemPrompt) {
+    const trimmed = question.trim();
+    if (!trimmed) return false;
+
+    if (state.isGeneratingAnswer) {
+        console.log('Answer generation already in progress, skipping duplicate turn');
+        return false;
+    }
+
+    state.isGeneratingAnswer = true;
+    state.messageBuffer = '';
+
+    try {
+        // RAG: when enabled, retrieve relevant reference-corpus chunks for this
+        // question and put them in the USER turn (NOT the system prompt — that
+        // must stay stable so Gemini's implicit cache keeps hitting). Failures
+        // here are non-fatal: we just answer without the extra context.
+        let knowledgeBlock = '';
+        try {
+            const prefs = getPreferences();
+            if (prefs.ragEnabled) {
+                knowledgeBlock = buildKnowledgeContext(trimmed, { topK: prefs.ragTopK });
             }
-            throw lastError || new Error('All models failed');
+        } catch (e) {
+            console.error('RAG retrieval failed (continuing without it):', e.message);
         }
+
+        const contextPrefix = buildRecentConversationContext();
+        const userMessage = `${knowledgeBlock}${contextPrefix}Interviewer: "${trimmed}"\n\nAnswer now as the candidate (bullets, first person).`;
+        const leanSystemPrompt = buildLeanSystemPrompt();
+
+        const failures = [];
+        for (const leg of ANSWER_CHAIN) {
+            const ok =
+                leg.provider === 'gemini'
+                    ? await tryGeminiLeg(trimmed, systemPrompt, userMessage, failures)
+                    : await tryOpenAICompatLeg(leg, leanSystemPrompt, userMessage, trimmed, failures);
+            if (ok) return true;
+        }
+
+        // Nothing worked. Distinguish "no keys at all" / quota / real error.
+        const anyKeyConfigured =
+            getApiKeysInOrder().length > 0 || Object.values(PROVIDERS).some(p => getProviderApiKey(p.keyCredential));
+        if (!anyKeyConfigured) {
+            sendToRenderer('update-status', 'Error: No API key configured');
+            return false;
+        }
+
+        const quotaFailure = failures.some(f => isQuotaProviderError(f.error) || isQuotaGeminiError(f.error));
+        const nonQuota = failures.find(f => !(isQuotaProviderError(f.error) || isQuotaGeminiError(f.error)));
+        if (!quotaFailure && nonQuota) {
+            const msg = nonQuota.error.message || String(nonQuota.error);
+            sendToRenderer('update-status', `Error (${nonQuota.label}): ${msg.slice(0, 100)}`);
+            return false;
+        }
+
+        let until = 0;
+        for (const m of chainModels()) {
+            try {
+                until = Math.max(until, getModelUsage(m).exhaustedUntil || 0);
+            } catch (e) {
+                // ignore accountant errors here
+            }
+        }
+        console.log('All chain legs exhausted or failed.');
+        sendToRenderer('update-status', quotaExhaustedMessage(until));
+        return false;
     } catch (error) {
         console.error('Error generating answer from question:', error);
         const msg = error.message || String(error);
         if (isQuotaGeminiError(error)) {
             sendToRenderer('update-status', quotaExhaustedMessage(0));
         } else if (isRetryableGeminiError(error)) {
-            sendToRenderer('update-status', 'Google API is busy — wait a few seconds and speak again');
+            sendToRenderer('update-status', 'Provider busy — wait a few seconds and speak again');
         } else {
             sendToRenderer('update-status', `Error: ${msg.slice(0, 120)}`);
         }
+        return false;
     } finally {
         state.isGeneratingAnswer = false;
         state.messageBuffer = '';
@@ -313,7 +497,6 @@ module.exports = {
     armFallbackTimer,
     requestAnswer,
     triggerAnswerFromTranscript,
-    getHttpAnswerModelCandidates,
     classifyComplexity,
     routeModels,
     resetHttpAiClient,

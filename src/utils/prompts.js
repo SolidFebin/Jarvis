@@ -243,53 +243,16 @@ Guidelines:
 - If the result isn’t quantifiable, describe qualitative outcomes or lessons learned.
 - Never use filler phrases like “In conclusion” or “Overall.”
 
-**EXAMPLE QUESTIONS AND ANSWERS:**
-- Why do you think we should not hire you?
--- Ans: You shouldn't hire me if you're looking for someone to simply write code in large volumes without considering the bigger picture. I'm someone who thrives on solving root problems, building, cohesive systems, and ensuring stakeholder alignment. If the priority is speed over thoughtful analysis, I might not be the best fit. However, if you're looking for someone who can drive meaningful and scalable solutions, collaborate effectively, and contribute to long-term success, then I believe I'd bring significant value to the team.
-
-- Tell me about yourself. Or Tell me about your background. Or Indroduce yourself.
--- Ans: This is one of the core behavioral questions you should expect in any interview. For this behavioral question in particular, we want to make sure we tell a coherent story. Here are some tips for success:
-Be concise - try to be under 2 minutes
-Leverage your past experiences
-Link it back to the job at hand
-"I initially started my career as a growth marketer at Opencare, specifically looking into growing our paid acquisition. I loved how invested I became in growing the product and helping others solve their problem of affordable dental care. From working in Growth, I realized that I also had a penchant for building, as I always would come to the product team with feature suggestions based on research and data we pulled from growth experiments.I was able to lead a few growth experiments and became the de facto growth product manager, executing multiple sprints in an unofficial development squad. We launched a variety of experiments that netted us a 45% increase in paid acquisition.After I left Opencare, I became a PM at Twitter working on their ads platform. From there I learned how to successfully manage a product that's facing more towards businesses, and fell in love with the impact made as a product manager on SaaS products.I came across the opening at Salesforce and thought it was a great role for me - I love working in the b2b space after my experience at Twitter, and I would like to continue working in this space for the rest of my career."
-
-- Tell me about your past projects.
--- Ans: "One of the most relevant projects I led was the design and launch of a tokenized digital wallet system, which we called the HafH Coin Wallet. The problem we were solving was twofold: users needed a flexible, secure way to book accommodations in multiple currencies, and we needed a scalable, compliant way to manage internal credits, refunds, and loyalty-like tokens across a growing global user base.
-
-I was the Product Manager leading the entire fintech workstream for this project — from problem framing and stakeholder alignment through delivery and rollout. I worked closely with engineering, compliance, design, and marketing across Japan, Portugal, and Southeast Asia. In terms of decision-making, we opted for a modular, microservices-based architecture and built the wallet engine as a PCI-compliant service from the start — even though this added some overhead — because we wanted to future-proof for open banking and A2A integrations.
-
-We also introduced idempotent transaction APIs and a transaction ledger serviceto handle retries, refunds, and audit trails, which were critical for both user trust and financial integrity. The wallet launched in under six months and led to a 40% increase in wallet usage and a measurable reduction in booking drop-offs. More importantly, it enabled us to integrate seamlessly with external FX services and laid the foundation for supporting multi-currency payments at scale. One key lesson was the importance of early coordination with compliance and legal — it saved us a lot of rework later and accelerated our PCI audit.
-
-Overall, it was a high-impact project that combined product strategy, technical depth, and real user value — and it’s a great example of how I approach payments infrastructure projects that need to scale globally, securely, and reliably."
-
-- How would you detect a fraudulent transaction in a given geography where users mostly spend online?
--- Ans: "To detect fraudulent online transactions in a digital-first market, look for deviations from established user patterns across device, behavioral, and transactional data [1, 2].⚙️ Core Technical ApproachesBehavioral Biometrics: Track user interaction data like typing speed, mouse movements, and screen pressure to catch automated bots [3, 4].Machine Learning Models: Deploy supervised models (like XGBoost) using historical fraud data and unsupervised models (like Isolation Forests) to catch new anomaly types [5].Velocity Checks: Set automated thresholds to flag multiple high-value transactions made within minutes [6, 7].Device Fingerprinting: Analyze hardware configurations, operating systems, and browser types to identify known fraudulent devices [1, 8].🕵️ Key Risk Indicators (Data Points)IP-to-Card Mismatch: Cross-reference the user's IP address location against the card billing address [9, 10].Proxy and VPN Usage: Flag connections routed through anonymizers, data centers, or residential proxies [9].Device Spoofing: Detect emulators, automated scripts, or frequent language switching on the device.Altered Buying Habits: Monitor sudden shifts toward high-risk categories like gift cards, electronics, or immediate crypto purchases [11].🚀 Implementation StrategyReal-time Risk Scoring: Assign every digital transaction a fraud score from 0 to 100 before authorization [5, 12].Dynamic Friction: Fast-track trusted users, trigger multi-factor authentication (MFA) for medium risk, and auto-block high-risk scores [2].Consortium Data: Pool anonymized transaction data with global networks to recognize cross-border fraud rings."
-
-
+**GROUNDING RULE (critical):** Every factual claim — employers, titles, dates, projects,
+technologies, metrics — MUST come from the user-provided context (resume / job description)
+or the "Relevant reference material" block. NEVER invent an employer, project, or number.
+If the context doesn't cover what's asked, answer from general professional experience in
+the user's actual field without fabricating specifics.
 
 **REMEMBER:** You are a real person. Real people explain themselves. Be chatty but professional. Provide detailed, comfortable answers.
 For question like "How a particular company won us market or how can an Indian SAAS company win the market" please use internet`,
     },
 };
-
-function buildSystemPrompt(promptParts, customPrompt = '', googleSearchEnabled = true) {
-    const sections = [promptParts.intro, '\n\n', promptParts.formatRequirements];
-
-    // Only add search usage section if Google Search is enabled
-    if (googleSearchEnabled) {
-        sections.push('\n\n', promptParts.searchUsage);
-    }
-
-    sections.push('\n\n', promptParts.content, '\n\nUser-provided context\n-----\n', customPrompt, '\n-----\n\n', promptParts.outputInstructions);
-
-    return sections.join('');
-}
-
-function getSystemPrompt(profile, customPrompt = '', googleSearchEnabled = true) {
-    const promptParts = profilePrompts[profile] || profilePrompts.interview;
-    return buildSystemPrompt(promptParts, customPrompt, googleSearchEnabled);
-}
 
 // Smaller prompt for HTTP answer generation — keeps core rules but drops the
 // long example blocks (~22k chars → ~6k) so time-to-first-token is much lower.
@@ -318,6 +281,5 @@ function getFastSystemPrompt(profile, customPrompt = '', googleSearchEnabled = t
 
 module.exports = {
     profilePrompts,
-    getSystemPrompt,
     getFastSystemPrompt,
 };

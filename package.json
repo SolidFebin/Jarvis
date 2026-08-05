@@ -9,6 +9,7 @@
         "package": "electron-forge package",
         "make": "electron-forge make",
         "publish": "electron-forge publish",
+        "test": "node --test 'test/*.test.js'",
         "lint": "echo \"No linting configured\"",
         "build:macos-audio": "bash src/native/macos/build.sh"
     },
@@ -27,6 +28,7 @@
     "license": "GPL-3.0",
     "dependencies": {
         "@google/genai": "^1.2.0",
+        "dompurify": "^3.4.13",
         "electron-squirrel-startup": "^1.0.1",
         "nodejs-whisper": "^0.3.0",
         "pdf-parse": "^2.4.5"

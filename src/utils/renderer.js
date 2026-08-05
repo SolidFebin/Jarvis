@@ -5,19 +5,20 @@ const { ipcRenderer } = require('electron');
 // NOT this file's directory. Hence './config/models' and './renderer/*'.
 // (The required modules are real CommonJS modules and resolve normally.)
 const { AUDIO, IMAGE } = require('./config/models');
+const { KEYBIND_ACTIONS, getDefaultKeybinds, normalizeKeybinds } = require('./config/keybinds');
 const { storage } = require('./renderer/storageClient');
 const { theme } = require('./renderer/theme');
 const { createVadGate } = require('./renderer/vad');
 
 let mediaStream = null;
-let screenshotInterval = null;
 let audioContext = null;
 let audioProcessor = null;
+let micAudioContext = null;
 let micAudioProcessor = null;
+let micStream = null;
 let candidateCueContext = null;
 let candidateCueProcessor = null;
 let candidateCueStream = null;
-let audioBuffer = [];
 const SAMPLE_RATE = AUDIO.sampleRate;
 const AUDIO_CHUNK_DURATION = AUDIO.chunkDurationSec; // seconds
 const BUFFER_SIZE = AUDIO.bufferSize; // ScriptProcessor buffer size
@@ -80,7 +81,14 @@ ipcRenderer.on('update-status', (event, status) => {
     jarvis.setStatus(status);
 });
 
-async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'medium') {
+// Global-shortcut dispatch from main. Replaces the old
+// webContents.executeJavaScript('jarvis.handleShortcut(...)') string injection —
+// same behavior, but no code-as-string crossing the process boundary.
+ipcRenderer.on('trigger-shortcut', (event, shortcutKey) => {
+    handleShortcut(shortcutKey);
+});
+
+async function startCapture(imageQuality = 'medium') {
     // Store the image quality for manual screenshots
     currentImageQuality = imageQuality;
 
@@ -113,9 +121,9 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
             console.log('macOS screen capture started - audio handled by SystemAudioDump');
 
             if ((audioMode === 'mic_only' || audioMode === 'both') && triggerMode !== 'candidate') {
-                let micStream = null;
+                let capturedMic = null;
                 try {
-                    micStream = await navigator.mediaDevices.getUserMedia({
+                    capturedMic = await navigator.mediaDevices.getUserMedia({
                         audio: {
                             sampleRate: SAMPLE_RATE,
                             channelCount: 1,
@@ -126,7 +134,7 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
                         video: false,
                     });
                     console.log('macOS microphone capture started');
-                    setupLinuxMicProcessing(micStream);
+                    setupLinuxMicProcessing(capturedMic);
                 } catch (micError) {
                     console.warn('Failed to get microphone access on macOS:', micError);
                 }
@@ -170,9 +178,9 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
 
             // Additionally get microphone input for Linux based on audio mode
             if ((audioMode === 'mic_only' || audioMode === 'both') && triggerMode !== 'candidate') {
-                let micStream = null;
+                let capturedMic = null;
                 try {
-                    micStream = await navigator.mediaDevices.getUserMedia({
+                    capturedMic = await navigator.mediaDevices.getUserMedia({
                         audio: {
                             sampleRate: SAMPLE_RATE,
                             channelCount: 1,
@@ -186,7 +194,7 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
                     console.log('Linux microphone capture started');
 
                     // Setup audio processing for microphone on Linux
-                    setupLinuxMicProcessing(micStream);
+                    setupLinuxMicProcessing(capturedMic);
                 } catch (micError) {
                     console.warn('Failed to get microphone access on Linux:', micError);
                     // Continue without microphone if permission denied
@@ -217,9 +225,9 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
             setupWindowsLoopbackProcessing();
 
             if ((audioMode === 'mic_only' || audioMode === 'both') && triggerMode !== 'candidate') {
-                let micStream = null;
+                let capturedMic = null;
                 try {
-                    micStream = await navigator.mediaDevices.getUserMedia({
+                    capturedMic = await navigator.mediaDevices.getUserMedia({
                         audio: {
                             sampleRate: SAMPLE_RATE,
                             channelCount: 1,
@@ -230,7 +238,7 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
                         video: false,
                     });
                     console.log('Windows microphone capture started');
-                    setupLinuxMicProcessing(micStream);
+                    setupLinuxMicProcessing(capturedMic);
                 } catch (micError) {
                     console.warn('Failed to get microphone access on Windows:', micError);
                 }
@@ -262,9 +270,14 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
 
         // Manual mode only - screenshots captured on demand via shortcut
         console.log('Manual mode enabled - screenshots will be captured on demand only');
+        return true;
     } catch (err) {
         console.error('Error starting capture:', err);
         jarvis.setStatus('error');
+        // Roll back any partially-acquired devices so the mic/screen aren't
+        // held after a failed or cancelled start.
+        stopCapture();
+        return false;
     }
 }
 
@@ -327,10 +340,14 @@ function createAudioProcessor(stream, ipcChannel) {
 }
 
 // Microphone capture — sent on its own channel so the main process can
-// distinguish mic from system audio.
-function setupLinuxMicProcessing(micStream) {
-    const { processor } = createAudioProcessor(micStream, 'send-mic-audio-content');
+// distinguish mic from system audio. The context AND stream are retained so
+// stopCapture can actually release the microphone; without that the OS mic
+// indicator stayed lit after the session ended and a context leaked per session.
+function setupLinuxMicProcessing(stream) {
+    const { context, processor } = createAudioProcessor(stream, 'send-mic-audio-content');
+    micAudioContext = context;
     micAudioProcessor = processor;
+    micStream = stream;
 }
 
 // System / loopback audio capture (Linux getDisplayMedia, Windows loopback).
@@ -524,20 +541,24 @@ async function captureManualScreenshot(imageQuality = null) {
 window.captureManualScreenshot = captureManualScreenshot;
 
 function stopCapture() {
-    if (screenshotInterval) {
-        clearInterval(screenshotInterval);
-        screenshotInterval = null;
-    }
-
     if (audioProcessor) {
         audioProcessor.disconnect();
         audioProcessor = null;
     }
 
-    // Clean up microphone audio processor (Linux only)
+    // Release the microphone completely: processor, context, and tracks. Any
+    // one of these left behind keeps the OS "mic in use" indicator on.
     if (micAudioProcessor) {
         micAudioProcessor.disconnect();
         micAudioProcessor = null;
+    }
+    if (micAudioContext) {
+        micAudioContext.close();
+        micAudioContext = null;
+    }
+    if (micStream) {
+        micStream.getTracks().forEach(track => track.stop());
+        micStream = null;
     }
 
     // Clean up the candidate voice-cue detector (Stall-and-Fetch)
@@ -691,6 +712,15 @@ const jarvis = {
 
     // Theme API
     theme,
+
+    // Keybinds — single source of truth shared with the main process
+    // (src/config/keybinds.js). Views must NOT keep their own default tables:
+    // the copies drifted and silently dropped the emergency-erase shortcut.
+    keybinds: {
+        actions: KEYBIND_ACTIONS,
+        getDefaults: () => getDefaultKeybinds(isMacOS),
+        normalize: saved => normalizeKeybinds(saved, isMacOS),
+    },
 
     // Refresh preferences cache (call after updating preferences)
     refreshPreferencesCache: loadPreferencesCache,

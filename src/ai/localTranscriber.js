@@ -11,6 +11,7 @@ const os = require('os');
 const { state } = require('./state');
 const { sendToRenderer } = require('./bridge');
 const { armFallbackTimer } = require('./answerGenerator');
+const { cleanTranscript: cleanQuestionText } = require('./transcriptCleaner');
 const { pcmToWav } = require('../audioUtils');
 const { AUDIO, TRANSCRIPTION } = require('../config/models');
 
@@ -114,6 +115,7 @@ async function drainQueue() {
         const text = await transcribeUtterance(samples);
         if (text && active) {
             state.currentTranscription += (state.currentTranscription ? ' ' : '') + text;
+            sendToRenderer('transcription-update', cleanQuestionText(state.currentTranscription, { engine: 'local', final: false }));
             armFallbackTimer();
         }
     } catch (e) {

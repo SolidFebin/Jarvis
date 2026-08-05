@@ -6,7 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { getConfigDir } = require('../storage');
+const { getConfigDir, registerClearHandler } = require('../storage');
 
 function knowledgeDir() {
     return path.join(getConfigDir(), 'knowledge');
@@ -149,6 +149,14 @@ function getStats() {
 function getVersion() {
     return version;
 }
+
+// A global "clear all data" deletes the knowledge files underneath us; drop the
+// in-memory arrays too, or the next mutation re-persists the deleted corpus.
+registerClearHandler(() => {
+    sources = null;
+    chunks = null;
+    version += 1;
+});
 
 module.exports = {
     addSource,

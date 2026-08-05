@@ -3,7 +3,7 @@ if (require('electron-squirrel-startup')) {
 }
 
 const { app, BrowserWindow, shell, ipcMain } = require('electron');
-const { createWindow, updateGlobalShortcuts } = require('./utils/window');
+const { createWindow } = require('./utils/window');
 const { setupGeminiIpcHandlers, stopMacOSAudioCapture, sendToRenderer } = require('./utils/gemini');
 const { setupRagIpcHandlers } = require('./ipc/ragHandlers');
 const storage = require('./storage');
@@ -279,9 +279,22 @@ function setupGeneralIpcHandlers() {
         }
     });
 
+    // Only ever hand http(s) URLs to the OS. Without this check a compromised
+    // renderer could pass file://, smb://, or an app-launching scheme and have
+    // the OS act on it.
     ipcMain.handle('open-external', async (event, url) => {
         try {
-            await shell.openExternal(url);
+            let parsed;
+            try {
+                parsed = new URL(String(url));
+            } catch (e) {
+                return { success: false, error: 'Invalid URL' };
+            }
+            if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+                console.warn('Blocked open-external for non-http(s) URL:', parsed.protocol);
+                return { success: false, error: 'Only http(s) URLs may be opened' };
+            }
+            await shell.openExternal(parsed.href);
             return { success: true };
         } catch (error) {
             console.error('Error opening external URL:', error);
@@ -289,13 +302,10 @@ function setupGeneralIpcHandlers() {
         }
     });
 
-    ipcMain.on('update-keybinds', (event, newKeybinds) => {
-        if (mainWindow) {
-            // Also save to storage
-            storage.setKeybinds(newKeybinds);
-            updateGlobalShortcuts(newKeybinds, mainWindow, sendToRenderer, geminiSessionRef);
-        }
-    });
+    // NOTE: 'update-keybinds' is handled in utils/window.js (which also
+    // persists + normalizes). Registering it here as well ran the whole
+    // unregisterAll()/register() cycle twice per save, and the second pass
+    // reported every accelerator as "already taken".
 
     // Debug logging from renderer
     ipcMain.on('log-message', (event, msg) => {

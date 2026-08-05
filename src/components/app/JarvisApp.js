@@ -240,6 +240,29 @@ export class JarvisApp extends LitElement {
             ipcRenderer.on('reconnect-failed', (_, data) => {
                 this.addNewResponse(data.message);
             });
+
+            // Double-tap Space (window focused, not while typing) = "answer now".
+            // A global Space hook would swallow every Space press system-wide,
+            // so this only works in-app; the global hotkey covers the rest.
+            this._lastSpaceTap = 0;
+            this._spaceTapHandler = e => {
+                if (e.code !== 'Space' || e.repeat) return;
+                const target = e.composedPath()[0];
+                const isEditable =
+                    target &&
+                    (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+                if (isEditable) return;
+                const now = Date.now();
+                if (now - this._lastSpaceTap < 400) {
+                    this._lastSpaceTap = 0;
+                    e.preventDefault();
+                    console.log('Double-tap Space → answer now');
+                    ipcRenderer.invoke('request-answer');
+                } else {
+                    this._lastSpaceTap = now;
+                }
+            };
+            window.addEventListener('keydown', this._spaceTapHandler);
         }
     }
 
@@ -252,6 +275,7 @@ export class JarvisApp extends LitElement {
             ipcRenderer.removeAllListeners('update-status');
             ipcRenderer.removeAllListeners('click-through-toggled');
             ipcRenderer.removeAllListeners('reconnect-failed');
+            if (this._spaceTapHandler) window.removeEventListener('keydown', this._spaceTapHandler);
         }
     }
 
@@ -355,13 +379,24 @@ export class JarvisApp extends LitElement {
             return;
         }
 
-        await jarvis.initializeGemini(this.selectedProfile, this.selectedLanguage);
-        // Pass the screenshot interval as string (including 'manual' option)
-        jarvis.startCapture(this.selectedScreenshotInterval, this.selectedImageQuality);
-        this.responses = [];
-        this.currentResponseIndex = -1;
-        this.startTime = Date.now();
-        this.currentView = 'assistant';
+        this.isInitializing = true;
+        try {
+            await jarvis.initializeGemini(this.selectedProfile, this.selectedLanguage);
+            // Await capture: if the user cancels the screen-picker we must not
+            // land in the assistant view with no stream and no way back.
+            const started = await jarvis.startCapture(this.selectedImageQuality);
+            if (started === false) {
+                this.setStatus('Screen capture was cancelled');
+                return;
+            }
+            this.responses = [];
+            this.currentResponseIndex = -1;
+            this.startTime = Date.now();
+            this.sessionActive = true;
+            this.currentView = 'assistant';
+        } finally {
+            this.isInitializing = false;
+        }
     }
 
     async handleAPIKeyHelp() {

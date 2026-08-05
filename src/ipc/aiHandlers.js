@@ -8,8 +8,9 @@ const { generateAnswerFromQuestion, requestAnswer } = require('../ai/answerGener
 const { sendImageToGeminiHttp } = require('../ai/visionAnalyzer');
 const { startMacOSAudioCapture, stopMacOSAudioCapture } = require('../ai/macAudioCapture');
 const { getCurrentSessionData, initializeNewSession } = require('../ai/conversation');
-const { feedSystemAudio } = require('../ai/transcription');
+const { feedSystemAudio, clearPendingAudio } = require('../ai/transcription');
 const { getFastSystemPrompt } = require('../utils/prompts');
+const { sendToRenderer } = require('../ai/bridge');
 
 function setupGeminiIpcHandlers(geminiSessionRef) {
     // Store the geminiSessionRef globally for reconnection access
@@ -91,6 +92,14 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         }
     });
 
+    // Discard the accumulated interviewer transcript (e.g. small talk you don't
+    // want answered) without generating anything.
+    ipcMain.handle('clear-transcript', async () => {
+        state.currentTranscription = '';
+        sendToRenderer('transcription-update', '');
+        return { success: true };
+    });
+
     ipcMain.handle('send-text-message', async (event, text) => {
         if (!geminiSessionRef.current) return { success: false, error: 'No active Gemini session' };
 
@@ -142,6 +151,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
     ipcMain.handle('close-session', async event => {
         try {
             stopMacOSAudioCapture();
+            clearPendingAudio();
 
             // Set flag to prevent reconnection attempts
             state.isUserClosing = true;
